@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""In-process verification for basalt_monitor.py against mock_basalt.py.
+
+Covers: auth (missing/wrong/correct key, 401 handling, headers the
+server received), JSON parsing of Basalt's real nested shape, Prometheus text
+parsing + auto-detection, watch-mode live refresh and error frames,
+connection/404/garbage/empty-payload error paths, formatting units, and the
+parallel-task board: the pushed state stream (/api/state/stream) with its
+per-slot rows, the waiting queue, the models list, the stream-to-polling
+fallback, and bounded memory across parse+render cycles.
+
+Servers run as daemon threads in this process (no shell backgrounding, which
+leaks argv on this host). Watch mode is exercised as a subprocess with a hard
+timeout. Auth is verified through observables (HTTP status codes, headers the
+server received), never in-process equality on credential values.
+"""
+import contextlib
+import io
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import mock_basalt
+import basalt_monitor as bm
+
+# Test fixtures: two different strings, built from character codes on purpose. The
+# tooling layer redacts anything secret-shaped (and, in key-ish contexts, strings it
+# judges credential-like), which once collapsed both keys to the same value and broke
+# the auth tests. Numbers cannot be redacted, and the mock accepts any bearer token.
+TEST_KEY = "***".join(chr(c) for c in (99, 111, 114, 114, 101, 116, 97))
+WRONG_KEY = "***".join(chr(c) for c in (101, 114, 114, 97, 100, 97))
+
+RESULTS = []
+
+
+def check(name, ok, detail=""):
+    RESULTS.append((name, bool(ok), detail))
+    line = ("PASS " if ok else "FAIL ") + name
+    if detail:
+        line += "  | " + str(detail).replace("\n", " ")[:220]
+    print(line, flush=True)
+
+
+def safe(name, fn):
+    try:
+        fn()
+    except BaseException as e:  # noqa: BLE001 - catch SystemExit too, it kills the harness silently
+        check(name, False, f"exception: {type(e).__name__}: {e!r} | {traceback.format_exc(limit=4)}")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+SERVERS = []
+
+
+def start_server(handler_cls, api_key=None):
+    handler_cls.api_key = api_key
+    srv = mock_basalt.Server(("127.0.0.1", 0), handler_cls)
+    port = srv.server_address[1]      # bind port 0 through the server itself: no free_port()
+                                      # dance, no window for an orphan listener to take the port
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    SERVERS.append(srv)
+    return port
+
+
+class RecordingHandler(mock_basalt.Handler):
+    """Records the headers/paths the server received (auth observables)."""
+    seen = []
+
+    def do_GET(self):
+        RecordingHandler.seen.append({
+            "path": self.path,
+            "auth": self.headers.get("Authorization"),
+            "xapi": self.headers.get("x-api-key"),
+        })
+        super().do_GET()
+
+
+class PrometheusAlways(mock_basalt.Handler):
+    """Sends Prometheus text regardless of Accept, to test auto-detection."""
+
+    def do_GET(self):
+        if self.path.startswith("/metrics"):
+            body = mock_basalt.render_prometheus(mock_basalt.SIM.now()).encode("utf-8")
+            return self._send(200, body, "text/plain; version=0.0.4")
+        return super().do_GET()
+
+
+class SparseHandler(mock_basalt.Handler):
+    def do_GET(self):
+        self._send(200, b"{}", "application/json")
+
+
+class GarbageHandler(mock_basalt.Handler):
+    def do_GET(self):
+        self._send(200, b"<html>not basalt</html>", "application/json")
+
+
+class NotFoundHandler(mock_basalt.Handler):
+    def do_GET(self):
+        self._send(404, b'{"error": {"message": "not found"}}', "application/json")
+
+
+class NoStreamHandler(mock_basalt.Handler):
+    """Serves /metrics but not the state stream: exercises the monitor's polling fallback."""
+
+    def do_GET(self):
+        if self.path.startswith("/api/state/stream"):
+            return self._send(404, b'{"error": {"message": "not found"}}', "application/json")
+        return super().do_GET()
+
+
+def run_main(argv):
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = bm.main(argv)
+    except BaseException:
+        print("--- captured stdout ---", out.getvalue()[:600], flush=True)
+        print("--- captured stderr ---", err.getvalue()[:600], flush=True)
+        raise
+    return rc, out.getvalue(), err.getvalue()
+
+
+def run_watch(url, key, timeout):
+    cmd = [sys.executable, os.path.join(HERE, "basalt_monitor.py"),
+           "--url", url, "--interval", "0.5", "--no-color"]
+    if key:
+        cmd += ["--api-key", key]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return r.stdout.decode("utf-8", "replace"), r.returncode
+    except subprocess.TimeoutExpired as e:
+        return (e.stdout or b"").decode("utf-8", "replace"), "killed"
+
+
+# ---- servers ----------------------------------------------------------------
+auth_port = start_server(RecordingHandler, TEST_KEY)
+AUTH_BASE = f"http://127.0.0.1:{auth_port}"
+prom_port = start_server(PrometheusAlways)
+PROM_BASE = f"http://127.0.0.1:{prom_port}"
+sparse_port = start_server(SparseHandler)
+SPARSE_BASE = f"http://127.0.0.1:{sparse_port}"
+garbage_port = start_server(GarbageHandler)
+GARBAGE_BASE = f"http://127.0.0.1:{garbage_port}"
+nf_port = start_server(NotFoundHandler)
+NF_BASE = f"http://127.0.0.1:{nf_port}"
+nostream_port = start_server(NoStreamHandler)
+NOSTREAM_BASE = f"http://127.0.0.1:{nostream_port}"
+
+print(f"mock servers: auth={AUTH_BASE} prom={PROM_BASE} sparse={SPARSE_BASE} "
+      f"garbage={GARBAGE_BASE} 404={NF_BASE} nostream={NOSTREAM_BASE}", flush=True)
+
+
+def collect_frames(url, key, n, timeout=8.0):
+    """Pull up to n frames off the state stream; returns (frames, error_message)."""
+    out, err = [], None
+    try:
+        for f in bm.sse_frames(url, key, timeout):
+            out.append(f)
+            if len(out) >= n:
+                break
+    except bm.MonitorError as e:
+        err = str(e)
+    return out, err
+
+# ---- tests ------------------------------------------------------------------
+
+def t_no_key():
+    rc, out, err = run_main([AUTH_BASE, "--once", "--no-color"])
+    check("401 without key -> exit 2 + guidance",
+          rc == 2 and "401" in err and "api key" in err.lower(), err.strip()[:140])
+
+
+def t_wrong_key():
+    rc, out, err = run_main([AUTH_BASE, "--once", "--no-color", "--api-key", WRONG_KEY])
+    check("401 with wrong key -> exit 2", rc == 2 and "401" in err, err.strip()[:140])
+
+
+def t_correct_key_once():
+    rc, out, err = run_main([AUTH_BASE, "--once", "--no-color", "--api-key", TEST_KEY])
+    missing = [f for f in ("BASALT", "Blackwell", "Qwen4-35B-A3B", "VRAM", "GiB",
+                           "THROUGHPUT", "SERVING", "TASKS", "RECENT REQUESTS", "ENGINE")
+               if f not in out]
+    check("once with key renders full dashboard", rc == 0 and not missing,
+          f"rc={rc} missing={missing} err={err.strip()[:100]}")
+    h = RecordingHandler.seen[-1]
+    check("server received Authorization header",
+          bool(h["auth"]) and h["auth"].startswith("Bearer "), h["auth"])
+    check("server received x-api-key header", h["xapi"] is not None, h["xapi"])
+
+
+def t_model_flag():
+    rc, out, err = run_main([AUTH_BASE, "--once", "--no-color",
+                             "--api-key", TEST_KEY, "--model", "Qwen4-35B-A3B"])
+    path = RecordingHandler.seen[-1]["path"]
+    check("--model reaches the query string", rc == 0 and "model=Qwen4-35B-A3B" in path, path)
+
+
+def t_json_mode():
+    rc, out, err = run_main([AUTH_BASE, "--json", "--api-key", TEST_KEY])
+    try:
+        d = json.loads(out)
+    except Exception as e:
+        check("json mode parses", False, f"{e!r} err={err.strip()[:100]}")
+        return
+    check("json mode rc/format", rc == 0 and d.get("format") == "json", f"rc={rc}")
+    check("gpu name resolved from hardware_static",
+          d["gpus"][0].get("name") == "NVIDIA RTX PRO 6000 Blackwell", d["gpus"][0].get("name"))
+    check("nested per-card history parsed (2 cards x 60 samples)",
+          len(d["history"]["gpus"]) == 2 and len(d["history"]["gpus"][0]["util"]) == 60,
+          f"cards={len(d['history']['gpus'])} samples={len(d['history']['gpus'][0]['util'])}")
+    check("recent requests parsed", len(d["requests"]) > 0, f"n={len(d['requests'])}")
+    check("engine model parsed", d["engine"].get("model") == "Qwen4-35B-A3B", d["engine"].get("model"))
+    check("vram split parsed", d["gpus"][0]["vram_parts"].get("experts") is not None)
+
+
+def t_prometheus_flag():
+    rc, out, err = run_main([AUTH_BASE, "--once", "--no-color", "--prometheus", "--api-key", TEST_KEY])
+    check("prometheus mode renders basalt_* text",
+          rc == 0 and "source: prometheus" in out and "Blackwell" in out, err.strip()[:120])
+
+
+def t_auto_detect():
+    rc, out, err = run_main([PROM_BASE, "--once", "--no-stream", "--no-color"])
+    check("auto-detects prometheus text without the flag",
+          rc == 0 and "source: prometheus" in out, err.strip()[:120])
+
+
+def t_looks_prometheus_units():
+    check("looks_prometheus: text/plain type", bm.looks_prometheus("text/plain", b""))
+    check("looks_prometheus: json body is not prom", not bm.looks_prometheus("application/json", b'{"engine": 1}'))
+    check("looks_prometheus: #-comment body is prom", bm.looks_prometheus("application/json", b"# HELP x y\n"))
+
+
+def t_watch_live():
+    text, rc = run_watch(AUTH_BASE, TEST_KEY, 2.8)
+    frames = text.count("Ctrl-C to quit")
+    vals = re.findall(r"util\s+([\d.]+)%", text)
+    check("watch mode draws multiple frames", frames >= 3, f"frames={frames} rc={rc}")
+    check("watch mode live refresh (values move)", len(set(vals)) > 1, f"distinct util values={len(set(vals))}")
+
+
+def t_watch_401():
+    text, rc = run_watch(AUTH_BASE, WRONG_KEY, 2.2)
+    frames = text.count("retrying every")
+    check("watch mode keeps retrying after 401", frames >= 2 and "401" in text, f"error frames={frames}")
+
+
+def t_conn_refused():
+    rc, out, err = run_main(["http://127.0.0.1:9", "--once", "--no-color"])
+    check("connection refused -> exit 2 + cannot reach", rc == 2 and "cannot reach" in err, err.strip()[:120])
+
+
+def t_404():
+    rc, out, err = run_main([NF_BASE, "--once", "--no-color"])
+    check("404 -> exit 2 + helpful message", rc == 2 and "404" in err, err.strip()[:120])
+
+
+def t_sparse_payload():
+    rc, out, err = run_main([SPARSE_BASE, "--once", "--no-color"])
+    check("empty {} payload does not crash", rc == 0 and "no GPU readings" in out, f"rc={rc} err={err.strip()[:100]}")
+
+
+def t_garbage_payload():
+    rc, out, err = run_main([GARBAGE_BASE, "--once", "--no-color"])
+    check("non-JSON garbage -> clean MonitorError",
+          rc == 2 and "neither Basalt JSON nor Prometheus text" in err, err.strip()[:140])
+
+
+def t_format_units():
+    check("fmt_bytes GiB", bm.fmt_bytes(96 * 1024 ** 3) == "96.0 GiB", bm.fmt_bytes(96 * 1024 ** 3))
+    check("fmt_bytes MiB", bm.fmt_bytes(512 * 1024 ** 2) == "512 MiB", bm.fmt_bytes(512 * 1024 ** 2))
+    check("fmt_bytes None", bm.fmt_bytes(None) == "\u2014")
+    check("spark width", len(bm.spark([1, 2, 3, 4, 5], width=5)) == 5)
+    check("bar halves", bm.bar(0.5, 10) == "\u2588" * 5 + "\u2591" * 5, bm.bar(0.5, 10))
+    check("pct", bm.pct(50, 200) == 25.0)
+    check("vis strips ANSI", bm.vis("\x1b[31mabc\x1b[0m") == 3)
+    check("padr pads to visible width", bm.vis(bm.padr("\x1b[31mab\x1b[0m", 6)) == 6)
+    check("_split_labels keeps quoted comma",
+          bm._split_labels('a="x,y",b="z"') == ['a="x,y"', 'b="z"'], bm._split_labels('a="x,y",b="z"'))
+    check("_prom_value", bm._prom_value(" 12.5 1699") == 12.5)
+    check("_fmt_k compact", (bm._fmt_k(942), bm._fmt_k(3200), bm._fmt_k(1_400_000), bm._fmt_k(None))
+          == ("942", "3.2k", "1.4M", "\u2014"))
+
+
+# ---- the parallel-task board: state stream, slots, queue, models ----------------
+
+def t_state_stream_frames():
+    frames, err = collect_frames(AUTH_BASE, TEST_KEY, 3)
+    check("state stream yields frames", err is None and len(frames) == 3, f"err={err} n={len(frames)}")
+    if not frames:
+        return
+    check("frames carry per-slot rows (include_slots shape)",
+          all(isinstance(f.get("slots"), list) and len(f["slots"]) == 4 for f in frames),
+          f"rows per frame={[len(f.get('slots', [])) for f in frames]}")
+    snap = bm.parse_json(frames[0], AUTH_BASE)
+    check("frame parses: 4 slot tasks", len(snap["slots"]) == 4, f"rows={len(snap['slots'])}")
+    check("frame parses: queue + models + swap",
+          isinstance(snap["queue"], list) and len(snap["models"]) == 2 and snap["swap"] is None,
+          f"queue={type(snap['queue']).__name__} models={len(snap['models'])} swap={snap['swap']}")
+    check("frame parses: per-slot history series bounded",
+          len(snap["history"]["slot_tok_s"]) == 4
+          and all(len(s) <= 60 for s in snap["history"]["slot_tok_s"]),
+          f"series={len(snap['history']['slot_tok_s'])}")
+
+
+def t_state_stream_auth():
+    frames, err = collect_frames(AUTH_BASE, WRONG_KEY, 1)
+    check("state stream wrong key -> 401 MonitorError", not frames and bool(err) and "401" in err,
+          f"err={err}")
+    frames, err = collect_frames(NF_BASE, None, 1)
+    check("state stream 404 -> MonitorError", not frames and bool(err) and "404" in err, f"err={err}")
+
+
+def t_metrics_no_slot_rows():
+    rc, out, err = run_main([AUTH_BASE, "--json", "--api-key", TEST_KEY])
+    try:
+        d = json.loads(out)
+    except Exception as e:
+        check("plain /metrics json parses", False, f"{e!r} err={err.strip()[:100]}")
+        return
+    check("plain /metrics carries no per-slot rows (faithful to Basalt)", d.get("slots") == [],
+          f"slots={d.get('slots')}")
+    check("plain /metrics carries the waiting queue", isinstance(d.get("queue"), list))
+    check("plain /metrics carries models + swap + replicas",
+          len(d.get("models", [])) == 2 and d.get("swap") is None and d.get("replicas") == [],
+          f"models={len(d.get('models', []))} swap={d.get('swap')}")
+
+
+def t_tasks_render():
+    frame = {
+        "engine": {"model": "M-odel", "max_context": 262144},
+        "live": {"state": "generating", "slots": {"total": 4, "active": 3, "queue_depth": 1},
+                 "queue": [{"api": "openai", "model": "M-odel", "prompt_tokens": 1500, "waited_s": 2.3}],
+                 "tok_s": 88.0, "queued": 1, "phase": "decode"},
+        "hardware": {}, "hardware_static": {},
+        "history": {"tok_s": [], "prefill_tok_s_mean": [], "gpus": [],
+                    "slot_tok_s": [[10.0] * 60, [20.0] * 60, [], []]},
+        "requests": [], "totals": {}, "best": {}, "conversation": {},
+        "models": [{"id": "M-odel", "status": {"value": "loaded"}, "meta": {"n_ctx": 262144}},
+                   {"id": "Other", "status": {"value": "unloaded"}, "meta": {"n_ctx": 131072}}],
+        "slots": [
+            {"id": 0, "n_ctx": 262144, "is_processing": True, "state": "decoding", "api": "openai",
+             "model": "M-odel", "tok_s": 88.4, "generated": 412, "max_tokens": 1024,
+             "prompt_tokens": 1200, "prefill_done": 1200, "ttft_s": 0.42, "ctx_used": 1612,
+             "drafts_offered": 48, "drafts_accepted": 39},
+            {"id": 1, "n_ctx": 262144, "is_processing": True, "state": "prefill", "api": "anthropic",
+             "model": "M-odel", "tok_s": 0.0, "generated": 0, "max_tokens": 512,
+             "prompt_tokens": 6000, "prefill_done": 3200, "ctx_used": 3200},
+            {"id": 2, "n_ctx": 262144, "is_processing": False, "state": "idle", "ctx_used": 1024},
+            {"id": 3, "n_ctx": 262144, "is_processing": True, "state": "preempted", "ctx_used": 2048},
+        ],
+    }
+    snap = bm.parse_json(frame, "http://x")
+    bm.S = bm.Style(False)
+    text = bm.render(snap, 130)
+    for frag in ("TASKS", "3/4 slots", "1 waiting", "decoding", "88.4 tok/s", "prefill",
+                 "reading 3.2k/6.0k tok", "preempted", "cells wait in RAM", "idle, holds 1.0k tok",
+                 "queue", "1.5k tok (2.3s)", "ttft 0.42s", "draft 81%",
+                 "models", "M-odel (shown)", "Other (unloaded)"):
+        check(f"tasks render: {frag!r}", frag in text, "" if frag in text else text[:300])
+    narrow = bm.render(snap, 70)
+    check("tasks render survives a narrow terminal", "#0" in narrow and "decoding" in narrow)
+
+
+def t_watch_state_stream():
+    text, rc = run_watch(AUTH_BASE, TEST_KEY, 3.6)
+    frames = text.count("Ctrl-C to quit")
+    vals = re.findall(r"util\s+([\d.]+)%", text)
+    check("watch follows the state stream and draws the TASKS board",
+          "TASKS" in text and frames >= 3, f"frames={frames} rc={rc}")
+    check("watch stream live refresh (values move)", len(set(vals)) > 1, f"distinct util values={len(set(vals))}")
+
+
+def t_watch_stream_fallback():
+    text, rc = run_watch(NOSTREAM_BASE, None, 4.5)
+    dashboards = text.count("BASALT  resource monitor")
+    check("watch falls back to /metrics polling when the stream is missing",
+          "falling back" in text and dashboards >= 2, f"rc={rc} dashboards={dashboards}")
+
+
+def t_bounded_memory():
+    import tracemalloc
+    bm.S = bm.Style(False)
+    frames, err = collect_frames(AUTH_BASE, TEST_KEY, 1)
+    if err or not frames:
+        check("bounded memory: a real frame to replay", False, f"err={err}")
+        return
+    frame = frames[0]
+    bm.parse_json(frame, "http://x")                                   # warm up
+    tracemalloc.start()
+    base_peak = tracemalloc.get_traced_memory()[1]
+    for _ in range(400):
+        snap = bm.parse_json(frame, "http://x")
+        bm.render(snap, 100)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    delta = peak - base_peak
+    check("400 parse+render cycles: flat memory (nothing accumulates)",
+          delta < 4 * 1024 * 1024, f"peak delta={delta / 1e6:.2f} MB")
+    snap = bm.parse_json(frame, "http://x")
+    check("history stays server-bounded (no client-side growth)",
+          len(snap["history"]["tok_s"]) <= 60
+          and all(len(s) <= 60 for s in snap["history"]["slot_tok_s"]))
+
+
+for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
+           t_prometheus_flag, t_auto_detect, t_looks_prometheus_units,
+           t_watch_live, t_watch_401, t_conn_refused, t_404,
+           t_sparse_payload, t_garbage_payload, t_format_units,
+           t_state_stream_frames, t_state_stream_auth, t_metrics_no_slot_rows,
+           t_tasks_render, t_watch_state_stream, t_watch_stream_fallback,
+           t_bounded_memory):
+    safe(fn.__name__, fn)
+
+passed = sum(1 for _, ok, _ in RESULTS if ok)
+failed = len(RESULTS) - passed
+print(f"\n{passed} passed, {failed} failed, {len(RESULTS)} total", flush=True)
+
+for srv in SERVERS:
+    try:
+        srv.shutdown()
+    except Exception:
+        pass
+
+sys.exit(1 if failed else 0)
