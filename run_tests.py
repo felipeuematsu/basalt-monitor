@@ -594,6 +594,97 @@ def t_frame_alignment():
           str([l for l in text.splitlines() if "more" in l][:2]))
 
 
+def t_layout_stability():
+    """The panel set depends on terminal size, never on live load: a 16-busy frame and an
+    idle frame at the same size show the same panels (overflow becomes '+N more')."""
+    import re
+    import time as _t
+
+    def mk(busy):
+        slots = [{"id": i, "n_ctx": 262144, "is_processing": i < busy,
+                  "state": "decoding" if i < busy else "idle",
+                  "tok_s": 90.0 if i < busy else None, "generated": 500 if i < busy else None,
+                  "max_tokens": 1024 if i < busy else None, "prompt_tokens": 1200,
+                  "prefill_done": 1200, "ctx_used": 1200 if i < busy else None}
+                 for i in range(16)]
+        return {
+            "engine": {"model": "M-odel", "max_context": 262144, "version": "0.7.2",
+                       "expert_slots": 100, "expert_total": 1024, "vram_free_mib": 800},
+            "live": {"state": "generating", "slots": {"total": 16, "active": busy}, "tok_s": 90.0},
+            "hardware": {"gpus": [{"index": 0, "util": 80, "mem_used": 8 * 1024 ** 3,
+                                   "mem_total": 12 * 1024 ** 3, "temp": 70}],
+                         "cpu": 40.0, "ram_used": 16 * 1024 ** 3, "ram_total": 32 * 1024 ** 3,
+                         "disk_read_mb": 20.0},
+            "hardware_static": {"gpus": [{"index": 0, "name": "GPU"}], "cpu_name": "C",
+                                "cores": 8, "threads": 16},
+            "history": {"tok_s": [90.0] * 60, "prefill_tok_s_mean": [], "gpus": [],
+                        "slot_tok_s": []},
+            "requests": [{"id": f"r_{i}", "slot": i, "time": _t.time(), "finish": "stop",
+                          "prompt_tokens": 100, "output_tokens": 10, "duration_s": 1.0}
+                         for i in range(8)],
+            "totals": {"requests": 10, "prompt": 1000, "written": 100, "since": _t.time() - 100},
+            "best": {}, "conversation": {}, "slots": slots, "models": [{"id": "M-odel"}],
+        }
+
+    def titles(lines):
+        out = set()
+        for t in re.findall(r"╭─ (.+?) ─", "\n".join(lines)):
+            # the TASKS title carries live counts (16/16, waiting): that is data, not
+            # the panel set — normalize it away before comparing
+            out.add("TASKS" if t.startswith("TASKS") else t)
+        return sorted(out)
+
+    bm.S = bm.Style(False)
+    snap_busy = bm.parse_json(mk(16), "http://x")
+    snap_idle = bm.parse_json(mk(0), "http://x")
+    for h in (26, 30, 36, 44):
+        tb = titles(bm.render_lines(snap_busy, 120, height=h))
+        ti = titles(bm.render_lines(snap_idle, 120, height=h))
+        check(f"same panel set at height {h} (busy vs idle)", tb == ti, f"busy={tb} idle={ti}")
+
+
+def t_fill_space():
+    """Leftover terminal height gets used: a taller terminal grows the frame (session
+    averages, engine facts, more idle rows) instead of leaving blank space, and never
+    exceeds the terminal."""
+    import time as _t
+    slots = [{"id": i, "n_ctx": 262144, "is_processing": i < 2,
+              "state": "decoding" if i < 2 else "idle",
+              "tok_s": 90.0 if i < 2 else None, "generated": 500 if i < 2 else None,
+              "max_tokens": 1024 if i < 2 else None, "prompt_tokens": 1200,
+              "prefill_done": 1200, "ctx_used": 1200 if i else None} for i in range(16)]
+    frame = {
+        "engine": {"model": "M-odel", "max_context": 262144, "version": "0.7.2",
+                   "quant": "NVFP4", "kv": "nvfp4", "vram_free_mib": 800},
+        "live": {"state": "generating", "slots": {"total": 16, "active": 2}, "tok_s": 90.0},
+        "hardware": {"gpus": [{"index": 0, "util": 80, "mem_used": 8 * 1024 ** 3,
+                               "mem_total": 12 * 1024 ** 3, "temp": 70}],
+                     "cpu": 40.0, "ram_used": 16 * 1024 ** 3, "ram_total": 32 * 1024 ** 3,
+                     "disk_read_mb": 20.0},
+        "hardware_static": {"gpus": [{"index": 0, "name": "GPU"}], "cpu_name": "C",
+                            "cores": 8, "threads": 16},
+        "history": {"tok_s": [90.0] * 60, "prefill_tok_s_mean": [], "gpus": [],
+                    "slot_tok_s": []},
+        "requests": [{"id": f"r_{i}", "slot": i, "time": _t.time(), "finish": "stop",
+                      "prompt_tokens": 100, "output_tokens": 10, "duration_s": 1.0}
+                     for i in range(3)],
+        "totals": {"requests": 10, "prompt": 1000, "written": 100, "reused": 500,
+                   "prompt_ms": 300000.0, "decode_ms": 40000.0, "since": _t.time() - 100},
+        "best": {}, "conversation": {}, "slots": slots, "models": [{"id": "M-odel"}],
+    }
+    snap = bm.parse_json(frame, "http://x")
+    bm.S = bm.Style(False)
+    short = bm.render_lines(snap, 120, height=26)
+    tall = bm.render_lines(snap, 120, height=44)
+    check("taller terminal gets a taller frame", len(tall) > len(short),
+          f"{len(tall)} vs {len(short)}")
+    check("filled frame never exceeds the terminal", len(tall) <= 44, str(len(tall)))
+    check("short frame trims instead of overflowing", len(short) <= 26, str(len(short)))
+    joined = "\n".join(tall)
+    check("fill adds session averages when there is room", "avg prompt" in joined,
+          joined[-200:])
+
+
 for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
            t_prometheus_flag, t_auto_detect, t_looks_prometheus_units,
            t_watch_live, t_watch_401, t_conn_refused, t_404,
@@ -601,7 +692,7 @@ for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
            t_state_stream_frames, t_state_stream_auth, t_metrics_no_slot_rows,
            t_tasks_render, t_watch_state_stream, t_watch_stream_fallback,
            t_bounded_memory, t_essentials_render, t_height_fit, t_ascii_glyphs, t_painter,
-           t_frame_alignment):
+           t_frame_alignment, t_layout_stability, t_fill_space):
     safe(fn.__name__, fn)
 
 passed = sum(1 for _, ok, _ in RESULTS if ok)

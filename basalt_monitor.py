@@ -553,6 +553,9 @@ def parse_json(data: dict, base: str) -> dict:
         "quant": engine.get("quant") if isinstance(engine.get("quant"), str) else None,
         "kv": engine.get("kv") if isinstance(engine.get("kv"), str) else None,
         "vram_free_mib": _num(engine.get("vram_free_mib")),
+        "commit": engine.get("commit") if isinstance(engine.get("commit"), str) else None,
+        "spec": _num(engine.get("spec")),
+        "batch_slots": _num(engine.get("batch_slots")),
     }
 
     slots = live.get("slots") if isinstance(live.get("slots"), dict) else {}
@@ -1117,7 +1120,7 @@ def _sec_batching(snap: dict, inner: int, max_lines=None) -> list:
     return lines[:max_lines] if max_lines is not None else lines
 
 
-def _sec_session(snap: dict, inner: int, max_lines=None) -> list:
+def _sec_session(snap: dict, inner: int, max_lines=None, full: bool = False) -> list:
     totals = snap.get("totals") or {}
     lines = []
     reqs = totals.get("requests")
@@ -1130,16 +1133,39 @@ def _sec_session(snap: dict, inner: int, max_lines=None) -> list:
     hit = f" · cache-hit {re_ / pt * 100:.0f}%" if re_ and pt else ""
     lines.append(f"Prompt {fmt_int(pt)} tok{hit}")
     lines.append(f"Output {fmt_int(gen)} tok")
+    if full:
+        pm, dm = totals.get("prompt_ms"), totals.get("decode_ms")
+        bits = []
+        if pm and reqs:
+            bits.append(f"avg prompt {pm / reqs / 1000:.1f}s")
+        if dm and gen:
+            bits.append(f"decode {dm / gen:.1f} ms/tok")
+        if bits:
+            lines.append("  " + S(" · ".join(bits), "bright_black"))
     return lines[:max_lines] if max_lines is not None else lines
 
 
-def _sec_engine(snap: dict, inner: int, max_lines=None) -> list:
+def _sec_engine(snap: dict, inner: int, max_lines=None, full: bool = False) -> list:
     engine = snap.get("engine") or {}
     lines = []
     if engine.get("error"):
         lines.append(S("error: " + str(engine["error"]), "bright_red"))
     if engine.get("vram_free_mib") is not None:
         lines.append(f"VRAM free {fmt_int(engine['vram_free_mib'])} MiB")
+    if full:
+        bits = []
+        if engine.get("commit"):
+            bits.append(str(engine["commit"])[:8])
+        if engine.get("spec"):
+            bits.append(f"spec {int(engine['spec'])}")
+        if engine.get("batch_slots"):
+            bits.append(f"{int(engine['batch_slots'])} slots")
+        if engine.get("quant"):
+            bits.append(str(engine["quant"]))
+        if engine.get("kv"):
+            bits.append("kv " + str(engine["kv"]))
+        if bits:
+            lines.append("  " + S(" · ".join(bits), "bright_black"))
     return lines[:max_lines] if max_lines is not None else lines
 
 
@@ -1330,25 +1356,31 @@ def _task_row(r: dict, slot_hist: list, width: int, now: float | None = None) ->
     return "  " + "  ".join(parts)
 
 
-def _sec_tasks(snap: dict, inner: int, idle_cap=None):
-    """The parallel-task board: busy slots first, then idle ones up to `idle_cap`
-    (None: all, 0: none), plus the waiting queue. Returns (lines, title)."""
+def _sec_tasks(snap: dict, inner: int, cap=None):
+    """The parallel-task board: busy slots first, then idle ones, plus the waiting queue.
+    `cap` bounds the board's row count (the terminal size decides it, never the live load);
+    overflow becomes "+N more" summaries, so the panel height is stable and the columns
+    stay balanced. Returns (lines, title)."""
     rows = snap.get("slots") or []
     queue = snap.get("queue") or []
     slot_hist = (snap.get("history") or {}).get("slot_tok_s") or []
     now = time.time()
     busy = [r for r in rows if r.get("is_processing")]
     idle = [r for r in rows if not r.get("is_processing")]
-    lines = [_task_row(r, slot_hist, inner, now) for r in busy]
-    # idle slots never flood the board: a few rows plus a "+N more" summary keep the two
-    # columns balanced (all-idle panels made the right stack tower over the left one)
-    if idle_cap is None:
-        idle_cap = 3
-    shown = idle[:max(0, idle_cap)]
-    lines += [_task_row(r, slot_hist, inner, now) for r in shown]
-    if idle_cap is not None and len(idle) > len(shown):
-        lines.append(S(f"+{len(idle) - len(shown)} more idle slots", "bright_black"))
-    if queue:
+    if cap is None:
+        cap = 6
+    over_b = len(busy) > cap
+    b = max(0, min(len(busy), cap - 1) if over_b else min(len(busy), cap))
+    lines = [_task_row(r, slot_hist, inner, now) for r in busy[:b]]
+    if over_b:
+        lines.append(S(f"+{len(busy) - b} more busy slots", "bright_black"))
+    room = cap - len(lines) - (1 if queue else 0)
+    over_i = len(idle) > room
+    i = max(0, min(len(idle), room - (1 if over_i else 0)))
+    lines += [_task_row(r, slot_hist, inner, now) for r in idle[:i]]
+    if over_i and len(lines) < cap:
+        lines.append(S(f"+{len(idle) - i} more idle slots", "bright_black"))
+    if queue and len(lines) < cap:
         qbits = []
         for q in queue[:4]:
             who = "·".join(b for b in (q.get("api"), q.get("model")) if b) or "request"
@@ -1368,6 +1400,26 @@ def _sec_tasks(snap: dict, inner: int, idle_cap=None):
     if queue:
         title += f" · {len(queue)} waiting"
     return lines, title
+
+
+def _sec_models(snap: dict, inner: int, max_lines=None) -> list:
+    """The router's models: what is loaded, asleep, and at which context size. This is
+    configuration, not load: stable rows that also give the left column something to grow
+    into when the terminal is tall."""
+    models = snap.get("models") or []
+    lines = []
+    for m in models[:4]:
+        mid = str(m.get("id") or "—")
+        st = str(m.get("status") or ("asleep" if m.get("asleep") else "—"))
+        col = "bright_green" if st == "loaded" else "yellow" if st == "asleep" else "dim"
+        line = S(clip(mid, max(8, inner - 16)), "bright_white") + "  " + S(st, col)
+        nctx = m.get("n_ctx")
+        if nctx:
+            line += S(f"  ctx {_fmt_k(nctx)}", "dim")
+        lines.append(line)
+    if len(models) > 4:
+        lines.append(S(f"+{len(models) - 4} more models", "bright_black"))
+    return lines[:max_lines] if max_lines is not None else lines
 
 
 def _sec_requests(snap: dict, inner: int, max_lines=None) -> list:
@@ -1445,8 +1497,9 @@ def _scope_bits(snap: dict, width: int) -> str:
 
 # ---- composition ------------------------------------------------------------------------------
 
-def _layout(snap: dict, width: int, cfg: dict) -> list:
-    """Assemble the screen from the section line-lists, honouring the per-section caps in `cfg`."""
+def _layout(snap: dict, width: int, cfg: dict, sizes: dict | None = None) -> list:
+    """Assemble the screen from the section line-lists, honouring the per-section caps in `cfg`.
+    When `sizes` is given, the left/right stack heights are reported in it (column balancing)."""
     note = cfg.get("note")
     header = _panel("", [_header_line(snap, width)], width)
     two = width >= 112
@@ -1462,56 +1515,104 @@ def _layout(snap: dict, width: int, cfg: dict) -> list:
     serving = _sec_serving(snap, li)
     perf = _sec_performance(snap, li, cfg.get("perf"))
     batch = _sec_batching(snap, li, cfg.get("batch"))
-    sess = _sec_session(snap, li, cfg.get("sess"))
-    engp = _sec_engine(snap, li, cfg.get("eng"))
+    sess = _sec_session(snap, li, cfg.get("sess"), full=bool(cfg.get("sess_full", False)))
+    engp = _sec_engine(snap, li, cfg.get("eng"), full=bool(cfg.get("eng_full", False)))
+    mods = _sec_models(snap, li, cfg.get("mods"))
     hw = _sec_hardware(snap, ri, detail=bool(cfg.get("hw_detail", True)))
     res = _sec_resources(snap, ri, cfg.get("res"))
-    tasks, tasks_title = _sec_tasks(snap, ri, cfg.get("tasks_idle"))
+    tasks, tasks_title = _sec_tasks(snap, ri, cfg.get("tasks_cap"))
     reqs = _sec_requests(snap, width - 4, cfg.get("req"))
 
     if two:
         left = (_panel("SERVING", serving, lw) + _panel("PERFORMANCE", perf, lw)
                 + _panel("BATCHING / PARALLEL", batch, lw)
-                + _panel("SESSION", sess, lw) + _panel("ENGINE", engp, lw))
+                + _panel("SESSION", sess, lw) + _panel("ENGINE", engp, lw)
+                + _panel("MODELS", mods, lw))
         right = (_panel("HARDWARE", hw, rw) + _panel("RESOURCES · LOCATION", res, rw)
                  + _panel(tasks_title, tasks, rw))
+        if sizes is not None:
+            sizes["lh"], sizes["rh"] = len(left), len(right)
         body = _join_columns(left, right, lw, rw)
     else:
         body = (_panel("SERVING", serving, width) + _panel("PERFORMANCE", perf, width)
                 + _panel(tasks_title, tasks, width) + _panel("HARDWARE", hw, width)
                 + _panel("RESOURCES · LOCATION", res, width)
                 + _panel("BATCHING / PARALLEL", batch, width)
-                + _panel("SESSION", sess, width) + _panel("ENGINE", engp, width))
+                + _panel("SESSION", sess, width) + _panel("ENGINE", engp, width)
+                + _panel("MODELS", mods, width))
     return header + body + _panel("RECENT REQUESTS", reqs, width) + [_footer_line(snap, width, note)]
 
 
 def render_lines(snap: dict, width: int, height: int | None = None,
                  note: str | None = None, fit: bool = True) -> list:
-    """The screen as a list of lines. With `fit` and `height`, sheds the least essential
-    sections first (requests, session, engine, trends, idle slots) so the frame never
-    exceeds the terminal: a frame taller than the screen scrolls on every redraw, and
-    that scrolling is the flicker."""
+    """The screen as a list of lines. With `fit` and `height`, the frame is picked from a
+    fixed ladder of section budgets and any leftover height is filled with extra content,
+    so the panel set depends on the terminal size and never jumps with live load: the TASKS
+    board is capped by size and its overflow becomes "+N more" summaries. A frame taller
+    than the screen scrolls on every redraw, and that scrolling is the flicker."""
     width = max(60, width)
     base_cfg = {"note": note, "perf": None, "batch": None, "sess": None, "eng": None,
-                "tasks_idle": None, "req": None, "hw_detail": True, "res": None}
+                "tasks_cap": None, "req": None, "hw_detail": True, "res": None, "mods": None,
+                "sess_full": False, "eng_full": False}
+    if not (fit and height):
+        return _layout(snap, width, base_cfg)
+    budget = max(14, height)
+    base_cfg["tasks_cap"] = max(4, min(16, budget // 3))
     lines = _layout(snap, width, base_cfg)
-    if fit and height:
-        budget = max(14, height)
-        ladder = (
-            dict(base_cfg, req=4, sess=0, eng=0),
-            dict(base_cfg, req=2, hw_detail=False, perf=3),
-            dict(base_cfg, req=0, sess=0, eng=0, perf=2, batch=2, tasks_idle=0,
-                 hw_detail=False, res=4),
-            dict(base_cfg, req=0, sess=0, eng=0, perf=1, batch=0, tasks_idle=0,
-                 hw_detail=False, res=0),
-        )
-        for over in ladder:
-            if len(lines) <= budget:
-                break
-            lines = _layout(snap, width, over)
-        if len(lines) > budget:            # last resort: never exceed the screen
-            lines = lines[:budget - 1] + [_footer_line(snap, width, note)]
+    if len(lines) <= budget:
+        return _fill(snap, width, budget, base_cfg, lines)
+    f0 = base_cfg["tasks_cap"]
+    ladder = (
+        dict(base_cfg, req=4),
+        dict(base_cfg, req=2, tasks_cap=max(3, f0 - 2)),
+        dict(base_cfg, req=0, tasks_cap=max(3, f0 - 4)),
+        dict(base_cfg, req=0, tasks_cap=max(2, f0 - 4), hw_detail=False, mods=0),
+        dict(base_cfg, req=0, tasks_cap=4, hw_detail=False, perf=2, batch=2, mods=0),
+        dict(base_cfg, req=0, tasks_cap=4, hw_detail=False, perf=2, batch=2, sess=1, mods=0),
+        dict(base_cfg, req=0, tasks_cap=3, hw_detail=False, perf=2, batch=2, sess=1,
+             eng=0, res=4, mods=0),
+        dict(base_cfg, req=0, tasks_cap=2, hw_detail=False, perf=1, batch=0,
+             sess=0, eng=0, res=3, mods=0),
+    )
+    for over in ladder:
+        if len(lines) <= budget:
+            break
+        lines = _layout(snap, width, over)
+    if len(lines) > budget:            # last resort: never exceed the screen
+        lines = lines[:budget - 1] + [_footer_line(snap, width, note)]
     return lines
+
+
+def _fill(snap: dict, width: int, budget: int, cfg: dict, lines: list) -> list:
+    """Spend leftover terminal height: session averages and engine facts first (left
+    column), then a taller TASKS board (right column), so the screen is filled without
+    one stack towering over the other. A left-column addition counts even when the frame
+    height cannot grow: it still shrinks the blank space under the shorter stack."""
+    def measure(c):
+        sizes = {}
+        n = len(_layout(snap, width, c, sizes))
+        return n, sizes.get("lh", 0), sizes.get("rh", 0)
+
+    n, lh, rh = measure(cfg)
+    for key in ("sess_full", "eng_full"):
+        if n >= budget:
+            break
+        cand = dict(cfg)
+        cand[key] = True
+        n2, lh2, rh2 = measure(cand)
+        if n2 <= budget and (n2 > n or lh2 > lh):
+            cfg, n, lh, rh = cand, n2, lh2, rh2
+    for k in range((cfg.get("tasks_cap") or 6) + 1, 17):
+        if n >= budget:
+            break
+        cand = dict(cfg, tasks_cap=k)
+        n2, lh2, rh2 = measure(cand)
+        if n2 > budget or rh2 > lh2 + 3:
+            break
+        if not (n2 > n or rh2 > rh):
+            break
+        cfg, n, lh, rh = cand, n2, lh2, rh2
+    return _layout(snap, width, cfg)
 
 
 def render(snap: dict, width: int, note: str | None = None) -> str:

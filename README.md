@@ -15,7 +15,9 @@ Template de painéis com borda, no estilo do strata monitor (colunas SERVING / P
 BATCHING à esquerda, HARDWARE / RESOURCES / TASKS à direita, tabela RECENT REQUESTS em largura total):
 
 - **TASKS**: slots do engine rodando em paralelo (decoding / prefill / idle / preempted),
-  com tok/s individual por slot, sparkline de 60s, agente (api·model), progresso e fila
+  com tok/s individual por slot, sparkline de 60s, agente (api·model), progresso e fila.
+  O quadro tem altura limitada pelo tamanho do terminal; o excedente vira "+N more", então
+  o conjunto de painéis não pisca conforme a carga muda
 - **PERFORMANCE**: velocidade total (tok/s), prefill, tendência com histórico de 60s e recordes
 - **SERVING**: modelo, estado, fila, **contexto preenchido** (meter) e fase
 - **HARDWARE**: por placa, **load %**, **temp**, potência, **VRAM usada/total (GiB)** com
@@ -25,7 +27,9 @@ BATCHING à esquerda, HARDWARE / RESOURCES / TASKS à direita, tabela RECENT REQ
   experts / kv / other, slots de experts em cache), **RAM** (experts, page cache, other) e
   **SSD** (conversas estacionadas com bytes e evictions, spill de experts, leitura/escrita)
 - **BATCHING / PARALLEL**: slots ocupados, fases, experts, espera mais antiga
-- **SESSION / ENGINE**: totais de vida, cache de conversa, VRAM livre
+- **SESSION / ENGINE / MODELS**: totais de vida, médias de latência, fatos do engine
+  (commit, quant, kv) e modelos do router com status/contexto. Com terminal alto, o espaço
+  sobra preenchido: médias, fatos e mais slots ociosos entram no quadro (sem estourar a altura)
 - **RECENT REQUESTS**: id, estado, slot, prompt, saída, tok/s, duração e path
 
 ## Uso
