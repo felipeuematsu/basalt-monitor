@@ -958,12 +958,14 @@ def _load_color(v) -> str:
 
 
 def _panel(title: str, lines: list, width: int, accent: str = "bright_green") -> list:
-    """A strata-style bordered box: rounded corners, the title in the top border, dim frame."""
+    """A strata-style bordered box: rounded corners, the title in the top border, dim frame.
+    Every line (top border, body, bottom border) is exactly `width` cells wide, or the
+    corners zig-zag against the body and the grid looks crooked."""
     if not lines:
         return []
     inner = max(8, width - 4)
     label = f" {title} " if title else ""
-    fill = max(0, width - 2 - vis(label))
+    fill = max(0, width - 3 - vis(label))
     out = [S(G.tl + G.h, "dim") + S(label, "bold", accent) + S(G.h * fill + G.tr, "dim")]
     for ln in lines:
         out.append(S(G.v, "dim") + " " + padr(clip(ln, inner), inner) + " " + S(G.v, "dim"))
@@ -1338,7 +1340,11 @@ def _sec_tasks(snap: dict, inner: int, idle_cap=None):
     busy = [r for r in rows if r.get("is_processing")]
     idle = [r for r in rows if not r.get("is_processing")]
     lines = [_task_row(r, slot_hist, inner, now) for r in busy]
-    shown = idle if idle_cap is None else idle[:max(0, idle_cap)]
+    # idle slots never flood the board: a few rows plus a "+N more" summary keep the two
+    # columns balanced (all-idle panels made the right stack tower over the left one)
+    if idle_cap is None:
+        idle_cap = 3
+    shown = idle[:max(0, idle_cap)]
     lines += [_task_row(r, slot_hist, inner, now) for r in shown]
     if idle_cap is not None and len(idle) > len(shown):
         lines.append(S(f"+{len(idle) - len(shown)} more idle slots", "bright_black"))
@@ -1445,8 +1451,10 @@ def _layout(snap: dict, width: int, cfg: dict) -> list:
     header = _panel("", [_header_line(snap, width)], width)
     two = width >= 112
     if two:
-        lw = (width - 3) * 3 // 7
-        rw = width - 3 - lw
+        # lw + gap(1) + rw must sum to `width`, or the body sits 2 cells narrower than the
+        # header/requests/footer panels and every edge zig-zags
+        lw = (width - 1) * 3 // 7
+        rw = width - 1 - lw
     else:
         lw = rw = width
     li, ri = lw - 4, rw - 4

@@ -551,13 +551,57 @@ def t_painter():
           and "\x1b[?25h\x1b[0m\n" in v, repr(v[:80]))
 
 
+def t_frame_alignment():
+    """Regression for the 'crooked' photo: every frame line must be exactly `width` cells
+    (footer excepted). A top border one cell wider than its body zig-zags the corners."""
+    import time as _t
+    slots = [{"id": i, "n_ctx": 262144, "is_processing": i < 2,
+              "state": "decoding" if i < 2 else "idle",
+              "tok_s": 90.0 if i < 2 else None, "generated": 500 if i < 2 else None,
+              "max_tokens": 1024 if i < 2 else None, "prompt_tokens": 1200,
+              "prefill_done": 1200, "ctx_used": 1200 if i else None} for i in range(16)]
+    frame = {
+        "engine": {"model": "M-odel", "max_context": 262144, "version": "0.7.2",
+                   "expert_slots": 100, "expert_total": 1024},
+        "live": {"state": "generating", "slots": {"total": 16, "active": 2}, "tok_s": 90.0},
+        "hardware": {"gpus": [{"index": 0, "util": 80, "mem_used": 8 * 1024 ** 3,
+                               "mem_total": 12 * 1024 ** 3, "temp": 70,
+                               "vram_parts": {"experts": 2 * 1024 ** 3, "kv": 3 * 1024 ** 3,
+                                              "other": 3 * 1024 ** 3}}],
+                     "cpu": 40.0, "ram_used": 16 * 1024 ** 3, "ram_total": 32 * 1024 ** 3,
+                     "ram_parts": {"experts": 8 * 1024 ** 3, "page_cache": 1024 ** 3},
+                     "disk_read_mb": 20.0},
+        "hardware_static": {"gpus": [{"index": 0, "name": "GPU", "bus": "0000:01:00.0"}],
+                            "cpu_name": "C", "cores": 8, "threads": 16},
+        "history": {"tok_s": [90.0] * 60, "prefill_tok_s_mean": [], "gpus": [], "slot_tok_s": []},
+        "requests": [{"id": f"r_{i}", "slot": i, "time": _t.time(), "finish": "stop",
+                      "prompt_tokens": 100, "output_tokens": 10, "duration_s": 1.0} for i in range(8)],
+        "totals": {"requests": 10, "prompt": 1000, "written": 100, "since": _t.time() - 100},
+        "best": {}, "conversation": {"parked": 2, "bytes": 2048},
+        "slots": slots, "models": [{"id": "M-odel"}],
+    }
+    snap = bm.parse_json(frame, "http://x")
+    bm.S = bm.Style(False)
+    for width in (160, 120, 100, 80):
+        lines = bm.render_lines(snap, width, fit=False)
+        bad = [(i, bm.vis(l)) for i, l in enumerate(lines[:-1]) if bm.vis(l) != width]
+        check(f"frame aligned at width {width}", not bad, str(bad[:6]))
+    lines = bm.render_lines(snap, 120, height=24, fit=True)
+    bad = [(i, bm.vis(l)) for i, l in enumerate(lines[:-1]) if bm.vis(l) != 120]
+    check("trimmed frame aligned", not bad, str(bad[:6]))
+    text = bm.render(snap, 120)
+    check("idle slots capped by default (+11 more)", "+11 more idle slots" in text,
+          str([l for l in text.splitlines() if "more" in l][:2]))
+
+
 for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
            t_prometheus_flag, t_auto_detect, t_looks_prometheus_units,
            t_watch_live, t_watch_401, t_conn_refused, t_404,
            t_sparse_payload, t_garbage_payload, t_format_units,
            t_state_stream_frames, t_state_stream_auth, t_metrics_no_slot_rows,
            t_tasks_render, t_watch_state_stream, t_watch_stream_fallback,
-           t_bounded_memory, t_essentials_render, t_height_fit, t_ascii_glyphs, t_painter):
+           t_bounded_memory, t_essentials_render, t_height_fit, t_ascii_glyphs, t_painter,
+           t_frame_alignment):
     safe(fn.__name__, fn)
 
 passed = sum(1 for _, ok, _ in RESULTS if ok)
