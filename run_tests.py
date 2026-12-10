@@ -195,8 +195,8 @@ def t_correct_key_once():
     rc, out, err = run_main([AUTH_BASE, "--once", "--no-color", "--api-key", TEST_KEY])
     missing = [f for f in ("BASALT / MONITOR", "Blackwell", "Qwen4-35B-A3B", "VRAM", "GiB",
                            "PERFORMANCE", "SERVING", "TASKS", "RECENT REQUESTS", "ENGINE",
-                           "HARDWARE", "BATCHING / PARALLEL", "load", "experts in RAM",
-                           "cores /", "MB/s read")
+                           "HARDWARE", "RESOURCES", "BATCHING / PARALLEL", "load",
+                           "cores /", "MB/s read", "expert spill", "parked 3 convs")
                if f not in out]
     check("once with key renders full dashboard", rc == 0 and not missing,
           f"rc={rc} missing={missing} err={err.strip()[:100]}")
@@ -436,11 +436,12 @@ def t_essentials_render():
         "live": {"state": "generating", "slots": {"total": 16, "active": 1}, "tok_s": 132.3,
                  "prefill_tok_s_mean": 3133.8, "prompt_tokens": 200066, "phase": "thinking"},
         "hardware": {"gpus": [{"index": 0, "util": 99, "mem_used": 11554521088,
-                               "mem_total": 12820938752, "temp": 70, "power": 104.6, "power_limit": 250.0}],
+                               "mem_total": 12820938752, "temp": 70, "power": 104.6, "power_limit": 250.0,
+                               "vram_parts": {"experts": 2359296000, "kv": 4747952128, "other": 4447272960}}],
                      "cpu": 53.2, "ram_used": 26800222208, "ram_total": 32175378432,
                      "ram_parts": {"experts": 12882804736, "page_cache": 7954034688, "other": 13917417472},
                      "disk_read_mb": 127.14},
-        "hardware_static": {"gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5070"}],
+        "hardware_static": {"gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5070", "bus": "0000:01:00.0"}],
                             "cpu_name": "AMD Ryzen 7 7800X3D 8-Core Processor", "cores": 8, "threads": 16,
                             "cuda": "13.5"},
         "history": {"tok_s": [100.0] * 60, "prefill_tok_s_mean": [], "gpus": [], "slot_tok_s": []},
@@ -449,7 +450,8 @@ def t_essentials_render():
                       "output_tokens": 6651, "decode_tok_s": 38.9}],
         "totals": {"requests": 6586, "prompt": 693318708, "written": 13053267,
                    "reused": 515256361, "since": _t.time() - 86400 * 2.5},
-        "best": {}, "conversation": {},
+        "best": {},
+        "conversation": {"parked": 15, "bytes": 12334992648, "evictions": 62, "restored": 75343},
         "slots": [{"id": 0, "n_ctx": 524288, "is_processing": True, "state": "decoding", "tok_s": 132.3,
                    "started": _t.time() - 65, "generated": 1003, "max_tokens": 4096,
                    "prompt_tokens": 200066, "prefill_done": 200066, "ctx_used": 200066}],
@@ -463,7 +465,9 @@ def t_essentials_render():
                  "Context", "200.1k/524.3k",
                  "load", "99%", "70°C", "105W/250W",
                  "VRAM", "10.8/11.9 GiB",
-                 "experts in RAM", "12.0 GiB",
+                 "RESOURCES", "0000:01:00.0", "experts 2.2 GiB", "kv 4.4 GiB",
+                 "1,028 / 10,240", "experts 12.0 GiB", "page cache 7.4 GiB",
+                 "parked 15 convs", "11.5 GiB", "evictions 62", "restored 75,343",
                  "CPU", "53.2%", "8 cores / 16 threads", "AMD Ryzen 7 7800X3D",
                  "Disk", "127.1 MB/s read", "write —",
                  "Slots", "1/16", "experts 1,028/10,240", "quant NVFP4",

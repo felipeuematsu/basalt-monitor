@@ -12,15 +12,18 @@ não existe.
 ## O que mostra
 
 Template de painéis com borda, no estilo do strata monitor (colunas SERVING / PERFORMANCE /
-BATCHING à esquerda, HARDWARE / TASKS à direita, tabela RECENT REQUESTS em largura total):
+BATCHING à esquerda, HARDWARE / RESOURCES / TASKS à direita, tabela RECENT REQUESTS em largura total):
 
 - **TASKS**: slots do engine rodando em paralelo (decoding / prefill / idle / preempted),
   com tok/s individual por slot, sparkline de 60s, agente (api·model), progresso e fila
 - **PERFORMANCE**: velocidade total (tok/s), prefill, tendência com histórico de 60s e recordes
 - **SERVING**: modelo, estado, fila, **contexto preenchido** (meter) e fase
 - **HARDWARE**: por placa, **load %**, **temp**, potência, **VRAM usada/total (GiB)** com
-  meter; **RAM do sistema** com split e **experts em RAM**; **CPU % + cores + threads**;
-  **disco leitura/escrita MB/s** (o Basalt não amostra escrita: mostra "—")
+  meter; **RAM do sistema**; **CPU % + cores + threads**; **disco leitura/escrita MB/s**
+  (o Basalt não amostra escrita: mostra "—")
+- **RESOURCES · LOCATION**: onde cada recurso vive: **VRAM** por placa (bus PCI, split
+  experts / kv / other, slots de experts em cache), **RAM** (experts, page cache, other) e
+  **SSD** (conversas estacionadas com bytes e evictions, spill de experts, leitura/escrita)
 - **BATCHING / PARALLEL**: slots ocupados, fases, experts, espera mais antiga
 - **SESSION / ENGINE**: totais de vida, cache de conversa, VRAM livre
 - **RECENT REQUESTS**: id, estado, slot, prompt, saída, tok/s, duração e path

@@ -453,8 +453,12 @@ def parse_json(data: dict, base: str) -> dict:
     conv = data.get("conversation") if isinstance(data.get("conversation"), dict) else {}
 
     static_gpus = static.get("gpus") if isinstance(static.get("gpus"), list) else []
+    static_bus = {}
+    for sg in (static_gpus or []):
+        if isinstance(sg, dict) and sg.get("index") is not None:
+            static_bus[sg["index"]] = sg.get("bus")
 
-    # ---- GPU cards (Basalt nests each card under hardware.gpus; name lives in hardware_static) ----
+    # ---- GPU cards (Basalt nests each card under hardware.gpus; name and bus live in hardware_static) ----
     gpus = []
     raw_gpus = hw.get("gpus") if isinstance(hw.get("gpus"), list) else []
     for i, g in enumerate(raw_gpus):
@@ -465,6 +469,7 @@ def parse_json(data: dict, base: str) -> dict:
         gpus.append({
             "index": idx,
             "name": g.get("name") or _gpu_name(static_gpus, idx, i),
+            "bus": g.get("bus") or static_bus.get(idx),
             "util": _num(g.get("util")),
             "mem_used": _num(g.get("mem_used")),
             "mem_total": _num(g.get("mem_total")),
@@ -879,9 +884,9 @@ def _prom_value(tail: str):
 # rendering: strata-style bordered panels, fitted to the terminal, redrawn without flicker
 #
 # The template follows the strata monitor: a header panel (name / state / connection), two
-# stacks of titled panels (SERVING, PERFORMANCE, BATCHING on the left; HARDWARE, TASKS on
-# the right), a full-width RECENT REQUESTS table and a footer line. Width and height are
-# budgets: every section trims itself ("+N more") instead of overflowing. A frame taller
+# stacks of titled panels (SERVING, PERFORMANCE, BATCHING on the left; HARDWARE, RESOURCES,
+# TASKS on the right), a full-width RECENT REQUESTS table and a footer line. Width and height
+# are budgets: every section trims itself ("+N more") instead of overflowing. A frame taller
 # than the screen scrolls on every redraw, and that scrolling is the flicker — so watch
 # mode fits each frame to the terminal and paints it with a single write.
 # ---------------------------------------------------------------------------------------------
@@ -1128,14 +1133,9 @@ def _sec_session(snap: dict, inner: int, max_lines=None) -> list:
 
 def _sec_engine(snap: dict, inner: int, max_lines=None) -> list:
     engine = snap.get("engine") or {}
-    conv = snap.get("conversation") or {}
     lines = []
     if engine.get("error"):
         lines.append(S("error: " + str(engine["error"]), "bright_red"))
-    parked, cbytes = conv.get("parked"), conv.get("bytes")
-    if parked is not None or cbytes:
-        lines.append(f"Conversation cache {fmt_int(parked) if parked is not None else '—'} parked"
-                     + (f" · {fmt_bytes(cbytes)}" if cbytes else ""))
     if engine.get("vram_free_mib") is not None:
         lines.append(f"VRAM free {fmt_int(engine['vram_free_mib'])} MiB")
     return lines[:max_lines] if max_lines is not None else lines
@@ -1188,10 +1188,6 @@ def _sec_hardware(snap: dict, inner: int, detail: bool = True) -> list:
             if ram.get("used") is not None and ram.get("total") else "—")
     lines.append(_lbl("RAM") + f"{rtxt} {S(bar((rf / 100.0) if rf is not None else None, 16), _load_color(rf))}"
                  + (f" {rf:.0f}%" if rf is not None else ""))
-    rp = ram.get("parts") or {}
-    if any(rp.get(k) for k in ("experts", "page_cache", "other")):
-        lines.append("  " + S("experts in RAM ", "dim") + S(fmt_bytes(rp.get("experts")), "bright_magenta")
-                     + f" · page cache {fmt_bytes(rp.get('page_cache'))} · other {fmt_bytes(rp.get('other'))}")
     cpu = snap.get("cpu") or {}
     cload = cpu.get("load")
     cores, threads = cpu.get("cores"), cpu.get("threads")
@@ -1214,6 +1210,67 @@ def _sec_hardware(snap: dict, inner: int, detail: bool = True) -> list:
             dline += f"  {S(dhist, 'bright_blue')}"
     lines.append(dline)
     return lines
+
+
+def _sec_resources(snap: dict, inner: int, max_lines=None) -> list:
+    """The placement map: where each tier's bytes live. VRAM per card (experts / kv / other and
+    the card's bus), the RAM expert arena and page cache, and what rests on the SSD (parked
+    conversations, expert spill). Load and totals live in HARDWARE; this answers *where*."""
+    lines = []
+    engine = snap.get("engine") or {}
+    gpus = snap.get("gpus") or []
+    for g in gpus[:2]:
+        vp = g.get("vram_parts") or {}
+        loc = f"GPU {g.get('index')}" + (f" · {g['bus']}" if g.get("bus") else "")
+        head = S("VRAM", "bold", "bright_blue") + "  " + S(loc, "dim")
+        parts = [S(k + " ", "dim") + S(fmt_bytes(vp.get(k)), col)
+                 for k, col in (("experts", "bright_magenta"), ("kv", "bright_cyan"), ("other", "dim"))
+                 if vp.get(k)]
+        if parts:
+            lines.append(head)
+            lines.append("  " + " · ".join(parts))
+        else:
+            lines.append(head + S("  no split reading", "bright_black"))
+    if len(gpus) > 2:
+        lines.append(S(f"+{len(gpus) - 2} more GPUs", "bright_black"))
+    es = engine.get("expert_slots")
+    if es is not None:
+        et = engine.get("expert_total")
+        lines.append("  " + S("expert slots ", "dim") + S(fmt_int(es), "bright_magenta")
+                     + (S(f" / {fmt_int(et)} cached in VRAM", "dim") if et else S(" cached in VRAM", "dim")))
+    rp = (snap.get("ram") or {}).get("parts") or {}
+    rparts = [S(k.replace("_", " ") + " ", "dim") + S(fmt_bytes(rp.get(k)), col)
+              for k, col in (("experts", "bright_magenta"), ("page_cache", "bright_blue"), ("other", "dim"))
+              if rp.get(k)]
+    if rparts:
+        lines.append(S("RAM", "bold", "bright_green") + "  " + " · ".join(rparts))
+    disk = snap.get("disk") or {}
+    rmb, wmb = disk.get("read_mb"), disk.get("write_mb")
+    sline = S("SSD", "bold", "bright_yellow") + "  "
+    sline += S(f"{rmb:.1f} MB/s read", "bright_blue") if rmb is not None else S("read —", "bright_black")
+    sline += S(f" · write {wmb:.1f} MB/s", "bright_blue") if wmb is not None else S(" · write —", "bright_black")
+    lines.append(sline)
+    conv = snap.get("conversation") or {}
+    parked, cbytes = conv.get("parked"), conv.get("bytes")
+    evict, restored = conv.get("evictions"), conv.get("restored")
+    bits = []
+    if parked is not None:
+        bit = S(f"parked {fmt_int(parked)} conv" + ("s" if parked != 1 else ""), "dim")
+        if cbytes:
+            bit += S(" · " + fmt_bytes(cbytes), "yellow")
+        bits.append(bit)
+    if evict:
+        bits.append(S(f"evictions {fmt_int(evict)}", "dim"))
+    if restored:
+        bits.append(S(f"restored {fmt_int(restored)}", "dim"))
+    if bits:
+        lines.append("  " + " · ".join(bits))
+    sp_e = engine.get("spill_experts")
+    if sp_e:
+        sp_b = engine.get("spill_bytes")
+        lines.append("  " + S("expert spill ", "dim")
+                     + S(fmt_int(sp_e) + (f" ({fmt_bytes(sp_b)})" if sp_b else ""), "bright_red"))
+    return lines[:max_lines] if max_lines is not None else lines
 
 
 def _task_row(r: dict, slot_hist: list, width: int, now: float | None = None) -> str:
@@ -1400,6 +1457,7 @@ def _layout(snap: dict, width: int, cfg: dict) -> list:
     sess = _sec_session(snap, li, cfg.get("sess"))
     engp = _sec_engine(snap, li, cfg.get("eng"))
     hw = _sec_hardware(snap, ri, detail=bool(cfg.get("hw_detail", True)))
+    res = _sec_resources(snap, ri, cfg.get("res"))
     tasks, tasks_title = _sec_tasks(snap, ri, cfg.get("tasks_idle"))
     reqs = _sec_requests(snap, width - 4, cfg.get("req"))
 
@@ -1407,11 +1465,13 @@ def _layout(snap: dict, width: int, cfg: dict) -> list:
         left = (_panel("SERVING", serving, lw) + _panel("PERFORMANCE", perf, lw)
                 + _panel("BATCHING / PARALLEL", batch, lw)
                 + _panel("SESSION", sess, lw) + _panel("ENGINE", engp, lw))
-        right = _panel("HARDWARE", hw, rw) + _panel(tasks_title, tasks, rw)
+        right = (_panel("HARDWARE", hw, rw) + _panel("RESOURCES · LOCATION", res, rw)
+                 + _panel(tasks_title, tasks, rw))
         body = _join_columns(left, right, lw, rw)
     else:
         body = (_panel("SERVING", serving, width) + _panel("PERFORMANCE", perf, width)
                 + _panel(tasks_title, tasks, width) + _panel("HARDWARE", hw, width)
+                + _panel("RESOURCES · LOCATION", res, width)
                 + _panel("BATCHING / PARALLEL", batch, width)
                 + _panel("SESSION", sess, width) + _panel("ENGINE", engp, width))
     return header + body + _panel("RECENT REQUESTS", reqs, width) + [_footer_line(snap, width, note)]
@@ -1425,15 +1485,17 @@ def render_lines(snap: dict, width: int, height: int | None = None,
     that scrolling is the flicker."""
     width = max(60, width)
     base_cfg = {"note": note, "perf": None, "batch": None, "sess": None, "eng": None,
-                "tasks_idle": None, "req": None, "hw_detail": True}
+                "tasks_idle": None, "req": None, "hw_detail": True, "res": None}
     lines = _layout(snap, width, base_cfg)
     if fit and height:
         budget = max(14, height)
         ladder = (
             dict(base_cfg, req=4, sess=0, eng=0),
             dict(base_cfg, req=2, hw_detail=False, perf=3),
-            dict(base_cfg, req=0, sess=0, eng=0, perf=2, batch=2, tasks_idle=0, hw_detail=False),
-            dict(base_cfg, req=0, sess=0, eng=0, perf=1, batch=0, tasks_idle=0, hw_detail=False),
+            dict(base_cfg, req=0, sess=0, eng=0, perf=2, batch=2, tasks_idle=0,
+                 hw_detail=False, res=4),
+            dict(base_cfg, req=0, sess=0, eng=0, perf=1, batch=0, tasks_idle=0,
+                 hw_detail=False, res=0),
         )
         for over in ladder:
             if len(lines) <= budget:
