@@ -261,7 +261,7 @@ class Sim:
         engine = {
             "model": MODEL, "max_context": MAX_CTX, "expert_slots": EXPERT_SLOTS, "expert_total": EXPERT_TOTAL,
             "spill": {"experts": 8, "bytes": 8 * 240 * 1024 * 1024}, "error": None, "ram_experts_mib": 24 * 1024,
-            "kv": "q8", "quant": "STQ-Trellis v8",
+            "kv": "q8", "quant": "STQ-Trellis v8", "version": "0.7.2", "vram_free_mib": round(_jit(790, 150)),
         }
         lead = rows[0] if generating else (rows[1] if reading else None)
         live = {

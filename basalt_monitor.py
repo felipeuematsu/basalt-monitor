@@ -205,27 +205,32 @@ def fmt_int(v) -> str:
 _SPARK_RAMPS = "▁▂▃▄▅▆▇█"
 
 
-def spark(values, width: int | None = None, lo: float | None = None, hi: float | None = None) -> str:
-    """A unicode sparkline over *values*. Normalises by min/max unless lo/hi given."""
+def spark(values, width: int | None = None, lo: float | None = None, hi: float | None = None,
+          ramp: str | None = None) -> str:
+    """A unicode sparkline over *values*. Normalises by min/max unless lo/hi given.
+    `ramp` overrides the default glyph ramp (the ascii mode brings its own)."""
     vals = [v for v in (values or []) if isinstance(v, (int, float))]
     if not vals:
         return ""
+    ramp = ramp if ramp is not None else _SPARK_RAMPS
     if width is not None:
         vals = vals[-width:]
     vmin = lo if lo is not None else min(vals)
     vmax = hi if hi is not None else max(vals)
     if vmax <= vmin:
-        mid = _SPARK_RAMPS[len(_SPARK_RAMPS) // 2]
+        mid = ramp[len(ramp) // 2]
         return mid * len(vals)
     span = vmax - vmin
     out = []
     for v in vals:
-        idx = int((v - vmin) / span * (len(_SPARK_RAMPS) - 1))
-        out.append(_SPARK_RAMPS[max(0, min(len(_SPARK_RAMPS) - 1, idx))])
+        idx = int((v - vmin) / span * (len(ramp) - 1))
+        out.append(ramp[max(0, min(len(ramp) - 1, idx))])
     return "".join(out)
 
 
-def bar(frac, width: int, fill: str = "█", empty: str = "░") -> str:
+def bar(frac, width: int, fill: str | None = None, empty: str | None = None) -> str:
+    fill = G.on if fill is None else fill
+    empty = G.off if empty is None else empty
     if frac is None:
         return empty * width
     frac = max(0.0, min(1.0, float(frac)))
@@ -493,7 +498,8 @@ def parse_json(data: dict, base: str) -> dict:
 
     cpu = {"load": _num(hw.get("cpu")), "cores": _num(static.get("cores")),
            "threads": _num(static.get("threads")), "name": static.get("cpu_name") or None}
-    disk = {"read_mb": _num(hw.get("disk_read_mb"))}
+    # the server samples disk reads only (telemetry SERIES); write stays None and renders as "—"
+    disk = {"read_mb": _num(hw.get("disk_read_mb")), "write_mb": _num(hw.get("disk_write_mb"))}
 
     # ---- history (server keeps ~60s; nested per-card series) ----
     hist_gpus = []
@@ -515,6 +521,7 @@ def parse_json(data: dict, base: str) -> dict:
         # the server's own per-slot decode series (one bounded list per slot); kept by reference, not copied
         "slot_tok_s": [s for s in (history.get("slot_tok_s") if isinstance(history.get("slot_tok_s"), list) else [])
                        if isinstance(s, list)],
+        "disk": history.get("disk_hist") if isinstance(history.get("disk_hist"), list) else [],
     }
 
     # ---- engine facts ----
@@ -525,14 +532,22 @@ def parse_json(data: dict, base: str) -> dict:
         spill_bytes = _num(spill.get("bytes"))
     elif isinstance(spill, (int, float)):
         spill_experts = float(spill)
+    emap = data.get("experts_map") if isinstance(data.get("experts_map"), dict) else {}
+    expert_total = _num(engine.get("expert_total"))
+    if expert_total is None:
+        expert_total = _num(emap.get("total"))
     engine_out = {
         "model": engine.get("model"),
         "max_context": _num(engine.get("max_context")),
         "expert_slots": _num(engine.get("expert_slots")),
-        "expert_total": _num(engine.get("expert_total")),
+        "expert_total": expert_total,
         "spill_experts": spill_experts,
         "spill_bytes": spill_bytes,
         "error": engine.get("error") or None,
+        "version": engine.get("version") if isinstance(engine.get("version"), str) else None,
+        "quant": engine.get("quant") if isinstance(engine.get("quant"), str) else None,
+        "kv": engine.get("kv") if isinstance(engine.get("kv"), str) else None,
+        "vram_free_mib": _num(engine.get("vram_free_mib")),
     }
 
     slots = live.get("slots") if isinstance(live.get("slots"), dict) else {}
@@ -577,6 +592,7 @@ def parse_json(data: dict, base: str) -> dict:
             "drafts_offered": _num(s.get("drafts_offered")),
             "drafts_accepted": _num(s.get("drafts_accepted")),
             "path": s.get("path") if isinstance(s.get("path"), str) else None,
+            "started": _num(s.get("started")),
         })
     queue_rows = []
     for q in (live.get("queue") if isinstance(live.get("queue"), list) else []):
@@ -615,6 +631,8 @@ def parse_json(data: dict, base: str) -> dict:
             tok_s = round(out / (ms / 1000.0), 1) if out and ms else None
         requests.append({
             "time": _num(r.get("time")),
+            "id": r.get("id") if isinstance(r.get("id"), str) else None,
+            "slot": _num(r.get("slot")),
             "state": state,
             "path": r.get("path"),
             "prompt_tokens": _num(r.get("prompt_tokens")),
@@ -622,6 +640,11 @@ def parse_json(data: dict, base: str) -> dict:
             "output_tokens": _num(r.get("output_tokens")),
             "tok_s": tok_s,
             "duration_s": _num(r.get("duration_s")),
+            "hit_rate": _num(r.get("hit_rate")),
+            "ttft_s": _num(r.get("ttft_s")),
+            "prompt_ms": _num(r.get("prompt_ms")),
+            "drafts_offered": _num(r.get("drafts_offered")),
+            "drafts_accepted": _num(r.get("drafts_accepted")),
         })
 
     totals_out = {
@@ -631,6 +654,7 @@ def parse_json(data: dict, base: str) -> dict:
         "reused_tokens": _num(totals.get("reused")),
         "prompt_ms": _num(totals.get("prompt_ms")),
         "decode_ms": _num(totals.get("decode_ms")),
+        "since": _num(totals.get("since")),
     }
     best_out = {
         "decode_tok_s": _get(best, "decode", "tok_s"),
@@ -852,17 +876,41 @@ def _prom_value(tail: str):
 
 
 # ---------------------------------------------------------------------------------------------
-# rendering
+# rendering: strata-style bordered panels, fitted to the terminal, redrawn without flicker
+#
+# The template follows the strata monitor: a header panel (name / state / connection), two
+# stacks of titled panels (SERVING, PERFORMANCE, BATCHING on the left; HARDWARE, TASKS on
+# the right), a full-width RECENT REQUESTS table and a footer line. Width and height are
+# budgets: every section trims itself ("+N more") instead of overflowing. A frame taller
+# than the screen scrolls on every redraw, and that scrolling is the flicker — so watch
+# mode fits each frame to the terminal and paints it with a single write.
 # ---------------------------------------------------------------------------------------------
 
-def _hr(width: int, title: str | None = None, color: str = "bright_black") -> str:
-    if not title:
-        return S("─" * width, color)
-    label = f" {title} "
-    fill = width - vis(label)
-    if fill < 0:
-        fill = 0
-    return S("─", color) + S(label, "bold", "cyan") + S("─" * fill, color)
+class _Glyphs:
+    """Box/meter glyphs, with an ASCII fallback for consoles that cannot show Unicode."""
+
+    def __init__(self, ascii_mode: bool = False):
+        if ascii_mode:
+            self.tl = self.tr = self.bl = self.br = "+"
+            self.h, self.v = "-", "|"
+            self.on, self.off = "#", "."
+            self.spark = ".:-=+*#@"
+        else:
+            self.tl, self.tr, self.bl, self.br = "╭", "╮", "╰", "╯"
+            self.h, self.v = "─", "│"
+            self.on, self.off = "█", "░"
+            self.spark = "▁▂▃▄▅▆▇█"
+
+
+G = _Glyphs()   # replaced in main() when --ascii / MONITOR_GLYPHS=ascii is asked for
+
+_SLOT_COLORS = {"decoding": "bright_green", "prefill": "bright_cyan",
+                "idle": "bright_black", "preempted": "yellow"}
+
+
+def _lbl(text: str) -> str:
+    """A dim 8-column field label, so values line up inside a panel."""
+    return S(padr(text, 8), "dim")
 
 
 def _fmt_k(n) -> str:
@@ -880,13 +928,297 @@ def _fmt_k(n) -> str:
     return f"{n:.0f}"
 
 
-_SLOT_COLORS = {"decoding": "bright_green", "prefill": "bright_cyan",
-                "idle": "bright_black", "preempted": "yellow"}
+def _fmt_dur(secs) -> str:
+    """Compact elapsed time: 45s · 2m05s · 3.2h · 8.9d."""
+    if secs is None:
+        return "—"
+    try:
+        secs = float(secs)
+    except (TypeError, ValueError):
+        return "—"
+    secs = max(0.0, secs)
+    if secs < 60:
+        return f"{secs:.0f}s"
+    if secs < 3600:
+        return f"{int(secs // 60)}m{int(secs % 60):02d}s"
+    if secs < 86400:
+        return f"{secs / 3600:.1f}h"
+    return f"{secs / 86400:.1f}d"
 
 
-def _task_row(r: dict, slot_hist: list, width: int) -> str:
+def _load_color(v) -> str:
+    if v is None:
+        return "bright_black"
+    return "bright_red" if v > 85 else "bright_green" if v > 50 else "white"
+
+
+def _panel(title: str, lines: list, width: int, accent: str = "bright_green") -> list:
+    """A strata-style bordered box: rounded corners, the title in the top border, dim frame."""
+    if not lines:
+        return []
+    inner = max(8, width - 4)
+    label = f" {title} " if title else ""
+    fill = max(0, width - 2 - vis(label))
+    out = [S(G.tl + G.h, "dim") + S(label, "bold", accent) + S(G.h * fill + G.tr, "dim")]
+    for ln in lines:
+        out.append(S(G.v, "dim") + " " + padr(clip(ln, inner), inner) + " " + S(G.v, "dim"))
+    out.append(S(G.bl + G.h * (width - 2) + G.br, "dim"))
+    return out
+
+
+def _join_columns(left: list, right: list, lw: int, rw: int) -> list:
+    """Two panel stacks side by side (strata's 3:4 grid); the shorter pads with blanks."""
+    h = max(len(left), len(right))
+    left = left + [""] * (h - len(left))
+    right = right + [""] * (h - len(right))
+    return [padr(l, lw) + " " + padr(r, rw) for l, r in zip(left, right)]
+
+
+def _header_line(snap: dict, width: int) -> str:
+    """One header row, strata-style: name, state, connection."""
+    live = snap.get("live") or {}
+    state = str(live.get("state") or "idle").lower()
+    if state == "loading" and live.get("load_percent") is not None:
+        st = S(f"LOADING {live['load_percent']:.0f}%", "bold", "yellow")
+    else:
+        st = S(state.upper(), "bold", state_color(state))
+    left = S("BASALT / MONITOR", "bold", "bright_green") + "   " + st
+    eng = snap.get("engine") or {}
+    static = snap.get("static") or {}
+    bits = [str(snap.get("url") or "").strip()]
+    if eng.get("version"):
+        bits.append("v" + str(eng["version"]))
+    if static.get("cuda"):
+        bits.append("cuda " + str(static["cuda"]))
+    right = S(" · ".join(b for b in bits if b), "dim")
+    inner = max(20, width - 4)
+    if vis(left) + vis(right) + 2 <= inner:
+        return left + " " * (inner - vis(left) - vis(right)) + right
+    return clip(left + "  " + right, inner)
+
+
+def _footer_line(snap: dict, width: int, note: str | None) -> str:
+    bits = ["Ctrl-C to quit",
+            "updated " + time.strftime("%H:%M:%S"),
+            "source: " + str(snap.get("format") or "json")]
+    if note:
+        bits.append(note)
+    return clip(S(" · ".join(bits), "bright_black"), width)
+
+
+# ---- sections -------------------------------------------------------------------------------
+
+def _sec_serving(snap: dict, inner: int) -> list:
+    live, engine = snap.get("live") or {}, snap.get("engine") or {}
+    lines = []
+    model = str(engine.get("model") or "—")
+    lines.append(_lbl("Model") + clip(model, max(8, inner - 10)))
+    state = str(live.get("state") or "idle")
+    st = S(state.upper(), "bold", state_color(state))
+    active = live.get("slots_active")
+    if active:
+        st += S(f"  ·  {int(active)} active", "bright_green")
+    lines.append(_lbl("State") + st)
+    qd, queued = live.get("queue_depth"), live.get("queued")
+    qbits = []
+    if qd is not None:
+        qbits.append(f"{int(qd)} engine")
+    if queued is not None:
+        qbits.append(f"{int(queued)} waiting")
+    if qbits:
+        lines.append(_lbl("Queue") + "  ·  ".join(qbits))
+    pt, mx = live.get("prompt_tokens"), engine.get("max_context")
+    if pt is not None and mx:
+        frac = max(0.0, min(1.0, pt / mx))
+        lines.append(_lbl("Context") + f"{_fmt_k(pt)}/{_fmt_k(mx)} tok  "
+                     f"{S(bar(frac, 16), 'bright_magenta')} {frac * 100:.0f}%")
+    if live.get("phase"):
+        lines.append(_lbl("Phase") + S(str(live["phase"]), "bright_cyan"))
+    scope = _scope_bits(snap, inner)
+    if scope:
+        lines.append(scope)
+    return lines
+
+
+def _range_txt(vals) -> str:
+    v = [x for x in (vals or []) if isinstance(x, (int, float)) and not isinstance(x, bool)]
+    if not v:
+        return ""
+    lo, hi = min(v), max(v)
+    return _fmt_k(lo) if hi == lo else f"{_fmt_k(lo)}-{_fmt_k(hi)}"
+
+
+def _sec_performance(snap: dict, inner: int, max_lines=None) -> list:
+    live, hist, best = snap.get("live") or {}, snap.get("history") or {}, snap.get("best") or {}
+    lines = []
+    tok = live.get("tok_s")
+    tok_txt = S(f"{tok:7.1f}", "bold", "bright_green") if tok is not None else S("      —", "bright_black")
+    spark_t = spark(hist.get("tok_s"), width=16, ramp=G.spark)
+    rng = _range_txt(hist.get("tok_s"))
+    line = _lbl("Total") + f"{tok_txt} {S('tok/s', 'dim')}"
+    if spark_t:
+        line += f"  {S(spark_t, 'bright_green')}" + (f" {S(rng, 'dim')}" if rng else "")
+    lines.append(line)
+    pre = live.get("prefill_tok_s")
+    pre_txt = f"{pre:8.1f}" if pre is not None else "       —"
+    spark_p = spark(hist.get("prefill"), width=16, ramp=G.spark)
+    line = _lbl("Prefill") + f"{pre_txt} {S('tok/s', 'dim')}"
+    if spark_p:
+        line += f"  {S(spark_p, 'bright_cyan')}"
+    lines.append(line)
+    bd, bp = best.get("decode_tok_s"), best.get("prefill_tok_s")
+    if bd is not None or bp is not None:
+        lines.append(_lbl("Best")
+                     + (f"{bd:.1f} decode" if bd is not None else "— decode")
+                     + "  ·  " + (f"{bp:.0f} prefill" if bp is not None else "— prefill"))
+    return lines[:max_lines] if max_lines is not None else lines
+
+
+def _sec_batching(snap: dict, inner: int, max_lines=None) -> list:
+    live, engine = snap.get("live") or {}, snap.get("engine") or {}
+    rows = snap.get("slots") or []
+    lines = []
+    a, t = live.get("slots_active"), live.get("slots_total")
+    if a is not None and t:
+        lines.append(_lbl("Slots") + S(f"{int(a)}/{int(t)}", "bold") + " occupied")
+    counts = {"prefill": 0, "decoding": 0, "idle": 0, "preempted": 0}
+    for r in rows:
+        st = r.get("state")
+        if st in counts:
+            counts[st] += 1
+    ph = f"read {counts['prefill']} · decode {counts['decoding']} · idle {counts['idle']}"
+    if counts["preempted"]:
+        ph += f" · preempted {counts['preempted']}"
+    lines.append(_lbl("Phases") + ph)
+    bits = []
+    es, et = engine.get("expert_slots"), engine.get("expert_total")
+    if es is not None and et:
+        bits.append(f"experts {fmt_int(es)}/{fmt_int(et)}")
+    if engine.get("spill_experts"):
+        bits.append(f"spill {fmt_int(engine['spill_experts'])}"
+                    + (f" ({fmt_bytes(engine['spill_bytes'])})" if engine.get("spill_bytes") else ""))
+    if engine.get("quant"):
+        bits.append(f"quant {engine['quant']}")
+    if bits:
+        lines.append(_lbl("Engine") + " · ".join(bits))
+    queue = snap.get("queue") or []
+    if queue:
+        waits = [x.get("waited_s") for x in queue if x.get("waited_s") is not None]
+        oldest = max(waits) if waits else None
+        lines.append(_lbl("Oldest") + (f"{oldest:.1f}s waiting" if oldest is not None else "—")
+                     + f"  ·  {len(queue)} queued")
+    return lines[:max_lines] if max_lines is not None else lines
+
+
+def _sec_session(snap: dict, inner: int, max_lines=None) -> list:
+    totals = snap.get("totals") or {}
+    lines = []
+    reqs = totals.get("requests")
+    since = totals.get("since")
+    head = f"Done {fmt_int(reqs) if reqs is not None else '—'}"
+    if since:
+        head += f" · lifetime {_fmt_dur(time.time() - since)}"
+    lines.append(head)
+    pt, gen, re_ = totals.get("prompt_tokens"), totals.get("gen_tokens"), totals.get("reused_tokens")
+    hit = f" · cache-hit {re_ / pt * 100:.0f}%" if re_ and pt else ""
+    lines.append(f"Prompt {fmt_int(pt)} tok{hit}")
+    lines.append(f"Output {fmt_int(gen)} tok")
+    return lines[:max_lines] if max_lines is not None else lines
+
+
+def _sec_engine(snap: dict, inner: int, max_lines=None) -> list:
+    engine = snap.get("engine") or {}
+    conv = snap.get("conversation") or {}
+    lines = []
+    if engine.get("error"):
+        lines.append(S("error: " + str(engine["error"]), "bright_red"))
+    parked, cbytes = conv.get("parked"), conv.get("bytes")
+    if parked is not None or cbytes:
+        lines.append(f"Conversation cache {fmt_int(parked) if parked is not None else '—'} parked"
+                     + (f" · {fmt_bytes(cbytes)}" if cbytes else ""))
+    if engine.get("vram_free_mib") is not None:
+        lines.append(f"VRAM free {fmt_int(engine['vram_free_mib'])} MiB")
+    return lines[:max_lines] if max_lines is not None else lines
+
+
+def _sec_hardware(snap: dict, inner: int, detail: bool = True) -> list:
+    gpus = snap.get("gpus") or []
+    hist_by = {h.get("index"): h for h in (snap.get("history") or {}).get("gpus") or []}
+    lines = []
+    if not gpus:
+        lines.append(S("no GPU readings", "bright_black"))
+    for g in gpus[:4]:
+        idx = g.get("index")
+        name = str(g.get("name") or f"GPU {idx}")
+        head = S(f"GPU {idx}", "bold") + " " + S(clip(name, max(8, inner - 12)), "bright_white")
+        if g.get("throttle"):
+            head += S(f"  !! {g['throttle']}", "yellow")
+        lines.append(head)
+        util, temp, power, plim = g.get("util"), g.get("temp"), g.get("power"), g.get("power_limit")
+        ucol = _load_color(util)
+        utxt = f"{util:3.0f}%" if util is not None else "  — "
+        pw = (f"{power:.0f}W" + (f"/{plim:.0f}W" if plim else "")) if power is not None else "—"
+        tt = f"{temp:.0f}°C" if temp is not None else "—"
+        lines.append(f"  {S('load ', 'dim')}{S(padr(utxt, 5), ucol)} {S(bar((util or 0) / 100.0, 16), ucol)}"
+                     f"  {S('temp ', 'dim')}{tt}  {S('power ', 'dim')}{pw}")
+        used, total = g.get("mem_used"), g.get("mem_total")
+        vf = pct(used, total)
+        vcol = "bright_red" if (vf or 0) > 92 else "bright_blue"
+        vt = f"{gib(used):.1f}/{gib(total):.1f} GiB" if (used is not None and total) else "—"
+        vline = f"  {S('VRAM ', 'dim')}{vt} {S(bar((vf / 100.0) if vf is not None else None, 12), vcol)}"
+        if vf is not None:
+            vline += f" {vf:.1f}%"
+        lines.append(vline)
+        if detail:
+            extras = []
+            sp = spark((hist_by.get(idx) or {}).get("util"), width=14, ramp=G.spark)
+            if sp:
+                extras.append(S("util " + sp, ucol))
+            if g.get("pcie_rx_mb") is not None:
+                extras.append(f"rx {g['pcie_rx_mb']:.0f} MB/s")
+            if g.get("sm_clock") is not None:
+                extras.append(f"sm {g['sm_clock']:.0f}MHz")
+            if extras:
+                lines.append("  " + " · ".join(extras))
+    if len(gpus) > 4:
+        lines.append(S(f"+{len(gpus) - 4} more GPUs", "bright_black"))
+    ram = snap.get("ram") or {}
+    rf = pct(ram.get("used"), ram.get("total"))
+    rtxt = (f"{gib(ram.get('used')):.1f}/{gib(ram.get('total')):.1f} GiB"
+            if ram.get("used") is not None and ram.get("total") else "—")
+    lines.append(_lbl("RAM") + f"{rtxt} {S(bar((rf / 100.0) if rf is not None else None, 16), _load_color(rf))}"
+                 + (f" {rf:.0f}%" if rf is not None else ""))
+    rp = ram.get("parts") or {}
+    if any(rp.get(k) for k in ("experts", "page_cache", "other")):
+        lines.append("  " + S("experts in RAM ", "dim") + S(fmt_bytes(rp.get("experts")), "bright_magenta")
+                     + f" · page cache {fmt_bytes(rp.get('page_cache'))} · other {fmt_bytes(rp.get('other'))}")
+    cpu = snap.get("cpu") or {}
+    cload = cpu.get("load")
+    cores, threads = cpu.get("cores"), cpu.get("threads")
+    ctxt = f"{int(cores)} cores / {int(threads)} threads" if cores and threads else ""
+    line = _lbl("CPU") + (f"{cload:.1f}%" if cload is not None else "—")
+    if ctxt:
+        line += f"  {ctxt}"
+    cname = str(cpu.get("name") or "")
+    if cname:
+        room = inner - vis(line) - 2
+        line += f"  {S(clip(cname, max(0, room)), 'dim')}" if room > 0 else ""
+    lines.append(line)
+    disk = snap.get("disk") or {}
+    rmb, wmb = disk.get("read_mb"), disk.get("write_mb")
+    dline = (_lbl("Disk") + (f"{rmb:.1f} MB/s read" if rmb is not None else "read —")
+             + f" · {f'write {wmb:.1f} MB/s' if wmb is not None else 'write —'}")
+    if detail:
+        dhist = spark((snap.get("history") or {}).get("disk"), width=14, ramp=G.spark)
+        if dhist:
+            dline += f"  {S(dhist, 'bright_blue')}"
+    lines.append(dline)
+    return lines
+
+
+def _task_row(r: dict, slot_hist: list, width: int, now: float | None = None) -> str:
     """One engine slot's line on the tasks board, in the spirit of the dashboard's Slots tab.
-    Optional figures (sparkline, ttft, drafts) drop out when the terminal is narrow."""
+    Optional figures (sparkline, elapsed, ttft, drafts) drop out when the terminal is narrow."""
     sid = r.get("id")
     state = r.get("state") or "idle"
     running = bool(r.get("is_processing"))
@@ -904,7 +1236,7 @@ def _task_row(r: dict, slot_hist: list, width: int) -> str:
         tok = r.get("tok_s")
         add(S(f"{tok:6.1f} tok/s", "bright_green") if tok is not None else S("     —   tok/s", "bright_black"))
         series = slot_hist[sid] if isinstance(sid, int) and 0 <= sid < len(slot_hist) else []
-        sp = spark(series, width=14)
+        sp = spark(series, width=14, ramp=G.spark)
         if sp:
             add(S(sp, "bright_green"))
     elif running and state == "prefill":
@@ -917,14 +1249,19 @@ def _task_row(r: dict, slot_hist: list, width: int) -> str:
         add(S(f"idle, holds {_fmt_k(held)} tok" if held else "idle", "bright_black"))
     who = "·".join(b for b in (r.get("api"), r.get("model")) if b)
     if who:
-        add(S(who, "dim"))
+        # the agent identity outranks the optional figures: clip it into the remaining budget
+        room = budget - spent - 2
+        if room >= 6:
+            add(S(clip(who, room), "dim"))
     if running and state != "preempted":
         gen, mx = r.get("generated"), r.get("max_tokens")
         if gen is not None:
             add(S(f"out {_fmt_k(gen)}" + (f"/{_fmt_k(mx)}" if mx else ""), "dim"))
         cu, nctx = r.get("ctx_used"), r.get("n_ctx")
-        if cu is not None and state != "preempted":
+        if cu is not None:
             add(S(f"ctx {_fmt_k(cu)}" + (f"/{_fmt_k(nctx)}" if nctx else ""), "dim"))
+        if now and r.get("started"):
+            add(S(_fmt_dur(now - r["started"]), "bright_black"))
         tt = r.get("ttft_s")
         if tt is not None:
             add(S(f"ttft {tt:.2f}s", "bright_black"))
@@ -934,26 +1271,20 @@ def _task_row(r: dict, slot_hist: list, width: int) -> str:
     return "  " + "  ".join(parts)
 
 
-def render_tasks(snap: dict, width: int) -> list[str]:
-    """The parallel-task board: one row per engine slot (the dashboard's Slots tab) plus the waiting
-    queue. Plain /metrics polling carries no per-slot rows, so with nothing to show the section
-    stays out of the way and SERVING's summary line speaks for itself."""
+def _sec_tasks(snap: dict, inner: int, idle_cap=None):
+    """The parallel-task board: busy slots first, then idle ones up to `idle_cap`
+    (None: all, 0: none), plus the waiting queue. Returns (lines, title)."""
     rows = snap.get("slots") or []
     queue = snap.get("queue") or []
-    if not rows and not queue:
-        return []
-    live = snap["live"]
-    busy = sum(1 for r in rows if r.get("is_processing"))
-    total = live.get("slots_total") or len(rows) or None
-    title = "TASKS"
-    if total:
-        title += f" · {busy}/{int(total)} slots"
-    if queue:
-        title += f" · {len(queue)} waiting"
-    lines = [_hr(width, title)]
     slot_hist = (snap.get("history") or {}).get("slot_tok_s") or []
-    for r in rows:
-        lines.append(padr(_task_row(r, slot_hist, width), width))
+    now = time.time()
+    busy = [r for r in rows if r.get("is_processing")]
+    idle = [r for r in rows if not r.get("is_processing")]
+    lines = [_task_row(r, slot_hist, inner, now) for r in busy]
+    shown = idle if idle_cap is None else idle[:max(0, idle_cap)]
+    lines += [_task_row(r, slot_hist, inner, now) for r in shown]
+    if idle_cap is not None and len(idle) > len(shown):
+        lines.append(S(f"+{len(idle) - len(shown)} more idle slots", "bright_black"))
     if queue:
         qbits = []
         for q in queue[:4]:
@@ -965,7 +1296,52 @@ def render_tasks(snap: dict, width: int) -> list[str]:
                 bit += S(f" ({q['waited_s']:.1f}s)", "bright_black")
             qbits.append(bit)
         more = S(f" +{len(queue) - 4} more", "bright_black") if len(queue) > 4 else ""
-        lines.append(padr("  " + S("queue ", "dim") + "  ".join(qbits) + more, width))
+        lines.append("  " + S("queue ", "dim") + "  ".join(qbits) + more)
+    live = snap.get("live") or {}
+    total = live.get("slots_total") or len(rows) or None
+    title = "TASKS"
+    if total:
+        title += f" · {len(busy)}/{int(total)} slots"
+    if queue:
+        title += f" · {len(queue)} waiting"
+    return lines, title
+
+
+def _sec_requests(snap: dict, inner: int, max_lines=None) -> list:
+    """The recent-requests table: id, state, slot, prompt, out, tok/s, dur, path."""
+    if max_lines == 0:
+        return []
+    reqs = snap.get("requests") or []
+    if not reqs:
+        return [S("none yet", "bright_black")] if snap.get("format") == "json" else []
+    show_path = inner >= 74
+    head = (padr(S("id", "bright_black"), 9) + padr(S("state", "bright_black"), 8)
+            + padr(S("slot", "bright_black"), 5) + padr(S("prompt", "bright_black"), 8)
+            + padr(S("out", "bright_black"), 7) + padr(S("tok/s", "bright_black"), 7)
+            + padr(S("dur", "bright_black"), 7) + ("path" if show_path else ""))
+    lines = [head]
+    cap = None if max_lines is None else max(1, max_lines - 1)
+    body = reqs if cap is None else reqs[:cap]
+    for r in body:
+        rid = str(r.get("id") or "—")
+        st = str(r.get("state") or "—")
+        scol = {"done": "green", "error": "bright_red"}.get(st, "white")
+        slot = r.get("slot")
+        tok = r.get("tok_s")
+        cells = (padr(clip(rid, 9), 9) + padr(S(st, scol), 8)
+                 + padr(S(f"s{int(slot)}" if slot is not None else "—", "bright_black"), 5)
+                 + padr(_fmt_k(r.get("prompt_tokens")), 8)
+                 + padr(_fmt_k(r.get("output_tokens")), 7)
+                 + padr(S(f"{tok:.1f}" if tok is not None else "—",
+                          "bright_green" if tok is not None else "bright_black"), 7)
+                 + padr(_fmt_dur(r.get("duration_s")), 7))
+        if show_path:
+            room = inner - vis(cells)
+            if room > 0:
+                cells += clip(str(r.get("path") or ""), room)
+        lines.append(cells)
+    if cap is not None and len(reqs) > len(body):
+        lines.append(S(f"+{len(reqs) - len(body)} more", "bright_black"))
     return lines
 
 
@@ -974,7 +1350,7 @@ def _scope_bits(snap: dict, width: int) -> str:
     a swap under way, pooled replicas. Empty when a single model serves and nothing is moving."""
     bits = []
     models = snap.get("models") or []
-    shown = snap["engine"].get("model")
+    shown = (snap.get("engine") or {}).get("model")
     if len(models) > 1:
         mtxt = []
         for m in models[:4]:
@@ -1004,247 +1380,107 @@ def _scope_bits(snap: dict, width: int) -> str:
     return clip(line, width)
 
 
-def render_header(snap: dict, width: int) -> list[str]:
-    live, engine = snap["live"], snap["engine"]
-    state = live.get("state") or "idle"
-    model = engine.get("model") or "—"
-    lines = []
-    title = S("BASALT", "bold", "bright_magenta") + S("  resource monitor", "dim")
-    lines.append(padr(title, width // 2) + padl(S(f"{snap['url']}", "bright_black"), width // 2))
-    state_txt = S(state.upper(), "bold", state_color(state))
-    if state == "loading" and live.get("load_percent") is not None:
-        state_txt = S(f"LOADING {live['load_percent']:.0f}%", "bold", "yellow")
-    ctx = ""
-    if engine.get("max_context"):
-        ctx = S(f"  ctx {fmt_int(engine['max_context'])}", "dim")
-    drv = snap.get("static", {})
-    drv_bits = [b for b in [drv.get("driver"), ("cuda " + drv["cuda"]) if drv.get("cuda") else None] if b]
-    drv_txt = S("  " + "   ".join(drv_bits), "bright_black") if drv_bits else ""
-    mid = f"{S('model ', 'dim')}{S(model, 'bold')}{ctx}{drv_txt}"
-    lines.append(padr(mid, width - vis(state_txt) - 2) + "  " + state_txt)
-    scope = _scope_bits(snap, width)
-    if scope:
-        lines.append(padr("  " + scope, width))
-    lines.append(_hr(width))
-    return lines
+# ---- composition ------------------------------------------------------------------------------
+
+def _layout(snap: dict, width: int, cfg: dict) -> list:
+    """Assemble the screen from the section line-lists, honouring the per-section caps in `cfg`."""
+    note = cfg.get("note")
+    header = _panel("", [_header_line(snap, width)], width)
+    two = width >= 112
+    if two:
+        lw = (width - 3) * 3 // 7
+        rw = width - 3 - lw
+    else:
+        lw = rw = width
+    li, ri = lw - 4, rw - 4
+
+    serving = _sec_serving(snap, li)
+    perf = _sec_performance(snap, li, cfg.get("perf"))
+    batch = _sec_batching(snap, li, cfg.get("batch"))
+    sess = _sec_session(snap, li, cfg.get("sess"))
+    engp = _sec_engine(snap, li, cfg.get("eng"))
+    hw = _sec_hardware(snap, ri, detail=bool(cfg.get("hw_detail", True)))
+    tasks, tasks_title = _sec_tasks(snap, ri, cfg.get("tasks_idle"))
+    reqs = _sec_requests(snap, width - 4, cfg.get("req"))
+
+    if two:
+        left = (_panel("SERVING", serving, lw) + _panel("PERFORMANCE", perf, lw)
+                + _panel("BATCHING / PARALLEL", batch, lw)
+                + _panel("SESSION", sess, lw) + _panel("ENGINE", engp, lw))
+        right = _panel("HARDWARE", hw, rw) + _panel(tasks_title, tasks, rw)
+        body = _join_columns(left, right, lw, rw)
+    else:
+        body = (_panel("SERVING", serving, width) + _panel("PERFORMANCE", perf, width)
+                + _panel(tasks_title, tasks, width) + _panel("HARDWARE", hw, width)
+                + _panel("BATCHING / PARALLEL", batch, width)
+                + _panel("SESSION", sess, width) + _panel("ENGINE", engp, width))
+    return header + body + _panel("RECENT REQUESTS", reqs, width) + [_footer_line(snap, width, note)]
 
 
-def render_throughput(snap: dict, width: int) -> list[str]:
-    live, best = snap["live"], snap["best"]
-    hist = snap["history"]
-    tok_s = live.get("tok_s")
-    prefill = live.get("prefill_tok_s")
-    lines = [_hr(width, "THROUGHPUT")]
-    tok_txt = S(f"{tok_s:6.1f}", "bold", "bright_green") if tok_s is not None else S("   —   ", "bright_black")
-    pre_txt = S(f"{prefill:8.1f}", "bright_cyan") if prefill is not None else S("   —    ", "bright_black")
-    row1 = (f"{S('decode ', 'dim')}{tok_txt} {S('tok/s', 'dim')}    "
-            f"{S('prefill ', 'dim')}{pre_txt} {S('tok/s', 'dim')}")
-    spark_tok = spark(hist.get("tok_s"), width=min(40, width))
-    if spark_tok:
-        row1 += "   " + S("60s ", "bright_black") + S(spark_tok, "bright_green")
-    lines.append(padr(row1, width))
-    best_bits = []
-    if best.get("decode_tok_s"):
-        best_bits.append(S(f"best decode {best['decode_tok_s']:.0f} tok/s", "bright_black"))
-    if best.get("prefill_tok_s"):
-        best_bits.append(S(f"best prefill {best['prefill_tok_s']:.0f} tok/s", "bright_black"))
-    if best_bits:
-        lines.append(padr("   ".join(best_bits), width))
-    return lines
-
-
-def render_gpus(snap: dict, width: int) -> list[str]:
-    gpus = snap["gpus"]
-    hist_by_index = {h.get("index"): h for h in snap["history"].get("gpus", [])}
-    lines = [_hr(width, f"GPU ({len(gpus)})" if gpus else "GPU")]
-    if not gpus:
-        lines.append(padr(S("no GPU readings from the server", "bright_black"), width))
-        return lines
-    for g in gpus:
-        name = g.get("name") or f"GPU {g.get('index')}"
-        head = f"{S(name, 'bold', 'bright_white')}"
-        if g.get("throttle"):
-            head += S(f"  ⚠ {g['throttle']}", "yellow")
-        lines.append(padr(head, width))
-        # VRAM bar
-        vfrac = pct(g.get("mem_used"), g.get("mem_total"))
-        vram_line = (f"  {S('VRAM ', 'dim')}"
-                     f"{S(fmt_bytes(g.get('mem_used')), 'bold'):>9}"
-                     f"{S(' / ' + fmt_bytes(g.get('mem_total')), 'dim')}"
-                     f"  {S(bar(vfrac, 24), 'bright_blue' if (vfrac or 0) < 85 else 'bright_red')}"
-                     f" {S(f'{vfrac:4.1f}%' if vfrac is not None else '   —  ', 'dim')}")
-        lines.append(padr(vram_line, width))
-        # vram parts
-        vp = g.get("vram_parts") or {}
-        if any(vp.get(k) for k in ("experts", "kv", "other")):
-            parts = "  " + S("split ", "bright_black")
-            parts += S("experts ", "dim") + S(fmt_bytes(vp.get("experts")), "bright_magenta")
-            parts += S("  kv ", "dim") + S(fmt_bytes(vp.get("kv")), "bright_cyan")
-            parts += S("  other ", "dim") + S(fmt_bytes(vp.get("other")), "bright_black")
-            lines.append(padr(parts, width))
-        # util / temp / power row with sparklines
-        hg = hist_by_index.get(g.get("index"), {})
-        util_spark = spark(hg.get("util"), width=20)
-        temp_spark = spark(hg.get("temp"), width=20)
-        power_spark = spark(hg.get("power"), width=20)
-        util = g.get("util")
-        ucol = "bright_green" if (util or 0) < 70 else ("yellow" if (util or 0) < 90 else "bright_red")
-        row = (f"  {S('util ', 'dim')}{S(f'{util:5.1f}%' if util is not None else '   —  ', ucol)}"
-               f" {S(util_spark, ucol)}")
-        lines.append(padr(row, width))
-        temp = g.get("temp")
-        tcol = "bright_green" if (temp is not None and temp < 70) else ("yellow" if (temp is not None and temp < 85) else "bright_red")
-        powv = g.get("power")
-        plim = g.get("power_limit")
-        pow_txt = f"{powv:6.1f}W" if powv is not None else "   —  "
-        if plim:
-            pow_txt += f"/{plim:.0f}W"
-        row = (f"  {S('temp ', 'dim')}{S(f'{temp:5.1f}°C' if temp is not None else '   —  ', tcol)}"
-               f" {S(temp_spark, tcol)}   {S('power ', 'dim')}{S(pow_txt, 'bright_yellow')} {S(power_spark, 'bright_yellow')}")
-        lines.append(padr(row, width))
-        # clocks / pcie / expert slots
-        bits = []
-        if g.get("sm_clock"):
-            bits.append(S(f"sm {g['sm_clock']:.0f}MHz", "bright_black"))
-        if g.get("mem_clock"):
-            bits.append(S(f"mem {g['mem_clock']:.0f}MHz", "bright_black"))
-        if g.get("pcie_gen") or g.get("pcie_gen_max"):
-            w = f"x{int(g['pcie_width'])}" if g.get("pcie_width") else ""
-            bits.append(S(f"pcie gen{int(g['pcie_gen'] or g['pcie_gen_max'])}{(' ' + w) if w else ''}", "bright_black"))
-        if g.get("pcie_rx_mb") is not None:
-            bits.append(S(f"rx {g['pcie_rx_mb']:.0f}MB/s", "bright_black"))
-        if g.get("expert_slots") is not None:
-            bits.append(S(f"expert slots {fmt_int(g['expert_slots'])}", "bright_magenta"))
-        if g.get("h2d_gbps") is not None:
-            bits.append(S(f"h2d {g['h2d_gbps']:.1f}GB/s", "bright_black"))
-        if bits:
-            lines.append(padr("  " + S("  ".join(bits), "bright_black"), width))
-    return lines
-
-
-def render_memory(snap: dict, width: int) -> list[str]:
-    ram, cpu, disk = snap["ram"], snap["cpu"], snap["disk"]
-    lines = [_hr(width, "MEMORY / CPU")]
-    rfrac = pct(ram.get("used"), ram.get("total"))
-    row = (f"  {S('RAM  ', 'dim')}{S(fmt_bytes(ram.get('used')), 'bold'):>9}{S(' / ' + fmt_bytes(ram.get('total')), 'dim')}"
-           f"  {S(bar(rfrac, 24), 'bright_blue' if (rfrac or 0) < 85 else 'bright_red')}"
-           f" {S(f'{rfrac:4.1f}%' if rfrac is not None else '   —  ', 'dim')}")
-    lines.append(padr(row, width))
-    rp = ram.get("parts") or {}
-    if any(rp.get(k) for k in ("experts", "page_cache", "other")):
-        parts = "  " + S("split ", "bright_black")
-        parts += S("experts ", "dim") + S(fmt_bytes(rp.get("experts")), "bright_magenta")
-        parts += S("  page cache ", "dim") + S(fmt_bytes(rp.get("page_cache")), "bright_cyan")
-        parts += S("  other ", "dim") + S(fmt_bytes(rp.get("other")), "bright_black")
-        lines.append(padr(parts, width))
-    cpu_load = cpu.get("load")
-    ccol = "bright_green" if (cpu_load or 0) < 70 else ("yellow" if (cpu_load or 0) < 90 else "bright_red")
-    crow = f"  {S('CPU  ', 'dim')}{S(f'{cpu_load:5.1f}%' if cpu_load is not None else '   —  ', ccol)}"
-    cores = []
-    if cpu.get("cores"):
-        cores.append(f"{int(cpu['cores'])}C")
-    if cpu.get("threads"):
-        cores.append(f"{int(cpu['threads'])}T")
-    if cpu.get("name"):
-        crow += S("  " + clip(cpu["name"], 40), "bright_black")
-    elif cores:
-        crow += S("  " + "/".join(cores), "bright_black")
-    lines.append(padr(crow, width))
-    if disk.get("read_mb") is not None:
-        dval = disk["read_mb"]
-        lines.append(padr(f"  {S('disk ', 'dim')}{S(f'{dval:.1f}', 'bright_black')} MB/s read", width))
-    return lines
-
-
-def render_serving(snap: dict, width: int) -> list[str]:
-    live, totals = snap["live"], snap["totals"]
-    lines = [_hr(width, "SERVING")]
-    active = live.get("slots_active")
-    total = live.get("slots_total")
-    queued = live.get("queue_depth")
-    if live.get("queued") is not None and queued is None:
-        queued = live.get("queued")
-    row = f"  {S('slots ', 'dim')}{S(f'{int(active)}/{int(total)}' if (active is not None and total) else (str(int(active)) if active is not None else '—'), 'bold')}"
-    row += S("  running ", "dim") + S(fmt_int(live.get("slots_active")) if active is not None else "—", "bright_green")
-    row += S("  queued ", "dim") + S(fmt_int(queued) if queued is not None else "0", "yellow" if (queued or 0) > 0 else "dim")
-    lines.append(padr(row, width))
-    trow = (f"  {S('tokens ', 'dim')}prompt {S(fmt_int(totals.get('prompt_tokens')), 'bright_cyan')}"
-            f"  gen {S(fmt_int(totals.get('gen_tokens')), 'bright_green')}"
-            f"  cache-hit {S(fmt_int(totals.get('reused_tokens')), 'bright_black')}")
-    if totals.get("requests") is not None:
-        trow += S(f"  reqs {fmt_int(totals['requests'])}", "bright_black")
-    lines.append(padr(trow, width))
-    return lines
-
-
-def render_requests(snap: dict, width: int) -> list[str]:
-    reqs = snap["requests"]
-    lines = [_hr(width, "RECENT REQUESTS")]
-    if not reqs:
-        lines.append(padr(S("none yet", "bright_black"), width))
-        return lines
-    # column header
-    hdr = (padr(S("when", "bright_black"), 10) + padr(S("state", "bright_black"), 10)
-           + padr(S("prompt", "bright_black"), 9) + padr(S("out", "bright_black"), 8)
-           + padr(S("tok/s", "bright_black"), 8) + padr(S("dur", "bright_black"), 8) + "path")
-    lines.append(padr(hdr, width))
-    for r in reqs:
-        t = r.get("time")
-        when = time.strftime("%H:%M:%S", time.localtime(t)) if t else "—"
-        st = r.get("state") or "—"
-        scol = {"done": "green", "error": "bright_red"}.get(st, "yellow")
-        cells = (padr(when, 10) + padr(S(st, scol), 10)
-                 + padr(fmt_int(r.get("prompt_tokens")), 9) + padr(fmt_int(r.get("output_tokens")), 8)
-                 + padr(fmt_num(r.get("tok_s"), 1), 8) + padr(fmt_num(r.get("duration_s"), 1) + "s", 8)
-                 + clip(str(r.get("path") or ""), max(0, width - 55)))
-        lines.append(padr(cells, width))
-    return lines
-
-
-def render_engine(snap: dict, width: int) -> list[str]:
-    engine = snap["engine"]
-    lines = [_hr(width, "ENGINE")]
-    bits = []
-    if engine.get("model"):
-        bits.append(S("model ", "dim") + S(engine["model"], "bold"))
-    if engine.get("max_context"):
-        bits.append(S("max_ctx ", "dim") + S(fmt_int(engine["max_context"]), "bright_cyan"))
-    if engine.get("expert_total") is not None:
-        e = S("experts ", "dim") + S(fmt_int(engine.get("expert_slots")) if engine.get("expert_slots") is not None else "—", "bright_magenta")
-        e += S("/" + fmt_int(engine["expert_total"]), "bright_black")
-        bits.append(e)
-    if engine.get("spill_experts"):
-        s = S("spill ", "dim") + S(fmt_int(engine["spill_experts"]), "yellow")
-        if engine.get("spill_bytes"):
-            s += S(" (" + fmt_bytes(engine["spill_bytes"]) + ")", "bright_black")
-        bits.append(s)
-    if engine.get("error"):
-        bits.append(S("error: " + str(engine["error"]), "bright_red"))
-    if bits:
-        lines.append(padr("  " + S("   ".join(bits), ""), width))
-    conv = snap.get("conversation") or {}
-    if conv.get("parked") is not None or conv.get("bytes"):
-        c = S("conversation cache ", "dim") + S(fmt_int(conv.get("parked")) if conv.get("parked") is not None else "—", "bright_black")
-        c += S(" parked, " + fmt_bytes(conv.get("bytes")) if conv.get("bytes") else "", "bright_black")
-        lines.append(padr("  " + c, width))
+def render_lines(snap: dict, width: int, height: int | None = None,
+                 note: str | None = None, fit: bool = True) -> list:
+    """The screen as a list of lines. With `fit` and `height`, sheds the least essential
+    sections first (requests, session, engine, trends, idle slots) so the frame never
+    exceeds the terminal: a frame taller than the screen scrolls on every redraw, and
+    that scrolling is the flicker."""
+    width = max(60, width)
+    base_cfg = {"note": note, "perf": None, "batch": None, "sess": None, "eng": None,
+                "tasks_idle": None, "req": None, "hw_detail": True}
+    lines = _layout(snap, width, base_cfg)
+    if fit and height:
+        budget = max(14, height)
+        ladder = (
+            dict(base_cfg, req=4, sess=0, eng=0),
+            dict(base_cfg, req=2, hw_detail=False, perf=3),
+            dict(base_cfg, req=0, sess=0, eng=0, perf=2, batch=2, tasks_idle=0, hw_detail=False),
+            dict(base_cfg, req=0, sess=0, eng=0, perf=1, batch=0, tasks_idle=0, hw_detail=False),
+        )
+        for over in ladder:
+            if len(lines) <= budget:
+                break
+            lines = _layout(snap, width, over)
+        if len(lines) > budget:            # last resort: never exceed the screen
+            lines = lines[:budget - 1] + [_footer_line(snap, width, note)]
     return lines
 
 
 def render(snap: dict, width: int, note: str | None = None) -> str:
-    blocks = []
-    blocks += render_header(snap, width)
-    blocks += render_throughput(snap, width)
-    blocks += render_gpus(snap, width)
-    blocks += render_memory(snap, width)
-    blocks += render_serving(snap, width)
-    blocks += render_tasks(snap, width)
-    blocks += render_engine(snap, width)
-    if snap["format"] == "json" or snap["requests"]:
-        blocks += render_requests(snap, width)
-    blocks.append("")
-    src = f"source: {snap['format']}" + (f" · {note}" if note else "")
-    blocks.append(S(f"updated {time.strftime('%H:%M:%S')}  ·  {src}  ·  Ctrl-C to quit", "bright_black"))
-    return "\n".join(blocks)
+    """One full frame as text (unfitted: --once and redirected output keep everything)."""
+    return "\n".join(render_lines(snap, width, note=note, fit=False))
+
+
+class Painter:
+    """Flicker-free terminal painting: the cursor hides while running, each frame is a
+    single write (home + frame + erase-to-end-of-screen), identical frames are skipped,
+    and cursor/colors are restored on exit. The old per-frame full-screen clear is what
+    made the screen flash."""
+
+    def __init__(self):
+        try:
+            self.tty = sys.stdout.isatty()
+        except Exception:
+            self.tty = False
+        self.last = None
+
+    def begin(self) -> None:
+        if self.tty:
+            sys.stdout.write("\x1b[?25l\x1b[2J")   # hide the cursor; clear once
+            sys.stdout.flush()
+
+    def paint(self, frame: str) -> None:
+        if self.tty:
+            if frame == self.last:
+                return                              # nothing changed: nothing to redraw
+            self.last = frame
+            sys.stdout.write("\x1b[H" + frame + "\x1b[J")
+        else:
+            sys.stdout.write(frame + "\n")          # logs keep every frame
+        sys.stdout.flush()
+
+    def end(self) -> None:
+        if self.tty:
+            sys.stdout.write("\x1b[?25h\x1b[0m\n")
+            sys.stdout.flush()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1268,80 +1504,75 @@ def make_snapshot(base, api_key, model, timeout, prometheus, hist):
     return snap
 
 
-def watch(args, base: str, width: int, hist) -> None:
-    """Watch mode. Follows Basalt's pushed state stream — the feed the web dashboard reads — which
-    carries the per-slot task rows, and falls back to polling /metrics when the stream is
-    unavailable (older server, proxy, wrong key). Draws in place; raises KeyboardInterrupt to quit."""
+def watch(args, base: str, size_fn, hist) -> None:
+    """Watch mode. Follows Basalt's pushed state stream — the feed the web dashboard reads —
+    which carries the per-slot task rows, falling back to polling /metrics when the stream is
+    unavailable (older server, proxy, wrong key). Frames fit the terminal and paint without
+    flicker; raises KeyboardInterrupt to quit."""
     interval = max(0.05, args.interval)
-    first = [True]
+    painter = Painter()
+    painter.begin()
+    try:
+        def draw_error(err: str, note: str) -> None:
+            painter.paint("\n".join([S("BASALT / MONITOR", "bold", "bright_green"),
+                                     S("  ! " + err, "bright_red"),
+                                     S("  " + note, "bright_black")]))
 
-    def draw(frame: str) -> None:
-        if sys.stdout.isatty():
-            sys.stdout.write("\x1b[2J\x1b[H" if first[0] else "\x1b[H")
-            sys.stdout.write(frame)
-            sys.stdout.write("\x1b[J")          # erase any leftover lines from a taller previous frame
-        else:
-            sys.stdout.write(frame)
-        sys.stdout.flush()
-        first[0] = False
-
-    def draw_error(err: str, note: str) -> None:
-        draw(_hr(width, "BASALT RESOURCE MONITOR") + "\n"
-             + S(f"  ⚠ {err}", "bright_red") + "\n"
-             + S(f"  {note}", "bright_black"))
-
-    def poll(note: str | None) -> None:
-        while True:
-            try:
-                snap = make_snapshot(base, args.api_key, args.model, args.timeout, args.prometheus, hist)
-            except MonitorError as e:
-                draw_error(str(e), f"retrying every {interval:g}s · Ctrl-C to quit")
-                time.sleep(interval)
-                continue
-            draw(render(snap, width, note=note))
-            time.sleep(interval)
-
-    use_stream = not args.no_stream and not args.model and not args.prometheus
-    if not use_stream:
-        poll(None)
-        return
-
-    # The stream: reconnect a few times, then settle on polling so the monitor never goes dark.
-    fails = 0
-    last_draw = 0.0
-    bad_frames = 0
-    while fails < 3:
-        try:
-            for data in sse_frames(base, args.api_key, max(args.timeout, 15.0)):
-                if not isinstance(data, dict):
-                    bad_frames += 1
-                    if bad_frames >= 3:
-                        raise MonitorError("state stream frames are not Basalt JSON objects")
-                    continue
-                bad_frames = 0
+        def poll(note):
+            while True:
+                width, height = size_fn()
                 try:
-                    snap = parse_json(data, base)
-                except Exception:                                    # one malformed frame: skip it
+                    snap = make_snapshot(base, args.api_key, args.model, args.timeout, args.prometheus, hist)
+                except MonitorError as e:
+                    draw_error(str(e), f"retrying every {interval:g}s · Ctrl-C to quit")
+                    time.sleep(interval)
                     continue
-                now = time.monotonic()
-                if now - last_draw >= 0.25:     # a busy server can push ~10 frames/s; redraw at ~4/s
-                    draw(render(snap, width))
-                    last_draw = now
-            raise MonitorError("state stream closed by the server")
-        except KeyboardInterrupt:
-            raise
-        except MonitorError as e:
-            fails += 1
-            if fails >= 3:
-                draw_error(str(e), f"falling back to /metrics polling every {interval:g}s · Ctrl-C to quit")
-                break
-            draw_error(str(e), f"state stream: retrying in {interval:g}s · Ctrl-C to quit")
-            time.sleep(interval)
-    poll("stream unavailable · polling /metrics")
+                painter.paint("\n".join(render_lines(snap, width, height, note=note, fit=True)))
+                time.sleep(interval)
+
+        use_stream = not args.no_stream and not args.model and not args.prometheus
+        if not use_stream:
+            poll(None)
+            return
+        # The stream: reconnect a few times, then settle on polling so the monitor never goes dark.
+        fails = 0
+        last_draw = 0.0
+        bad_frames = 0
+        while fails < 3:
+            try:
+                for data in sse_frames(base, args.api_key, max(args.timeout, 15.0)):
+                    if not isinstance(data, dict):
+                        bad_frames += 1
+                        if bad_frames >= 3:
+                            raise MonitorError("state stream frames are not Basalt JSON objects")
+                        continue
+                    bad_frames = 0
+                    try:
+                        snap = parse_json(data, base)
+                    except Exception:                                    # one malformed frame: skip it
+                        continue
+                    now = time.monotonic()
+                    if now - last_draw >= 0.25:     # a busy server can push ~10 frames/s; redraw at ~4/s
+                        width, height = size_fn()
+                        painter.paint("\n".join(render_lines(snap, width, height, fit=True)))
+                        last_draw = now
+                raise MonitorError("state stream closed by the server")
+            except KeyboardInterrupt:
+                raise
+            except MonitorError as e:
+                fails += 1
+                if fails >= 3:
+                    draw_error(str(e), f"falling back to /metrics polling every {interval:g}s · Ctrl-C to quit")
+                    break
+                draw_error(str(e), f"state stream: retrying in {interval:g}s · Ctrl-C to quit")
+                time.sleep(interval)
+        poll("stream unavailable · polling /metrics")
+    finally:
+        painter.end()
 
 
 def main(argv=None) -> int:
-    global S
+    global S, G
     ap = argparse.ArgumentParser(prog="basalt-monitor", description="Faithful CLI resource monitor for a Basalt inference server.")
     ap.add_argument("url_pos", nargs="?", default=None, metavar="URL",
                     help="Basalt server base URL (positional; wins over --url)")
@@ -1359,7 +1590,9 @@ def main(argv=None) -> int:
                     help="poll /metrics instead of following the pushed state stream (/api/state/stream)")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI color")
     ap.add_argument("--color", action="store_true", help="force ANSI color on")
-    ap.add_argument("--width", type=int, default=0, help="render width (default: terminal width, capped at 100)")
+    ap.add_argument("--ascii", action="store_true",
+                    help="ASCII glyphs and borders (legacy consoles that cannot show Unicode)")
+    ap.add_argument("--width", type=int, default=0, help="render width (default: terminal width, capped at 160)")
     ap.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout seconds (default 5)")
     args = ap.parse_args(argv)
 
@@ -1369,8 +1602,20 @@ def main(argv=None) -> int:
     S = Style(_color_enabled(forced))
 
     import shutil
-    term_w = shutil.get_terminal_size((100, 30)).columns
-    width = args.width if args.width > 0 else max(60, min(term_w, 100))
+
+    def size_fn():
+        t = shutil.get_terminal_size((100, 30))
+        w = args.width if args.width > 0 else max(60, min(t.columns, 160))
+        return w, t.lines
+
+    ascii_mode = bool(args.ascii) or os.environ.get("MONITOR_GLYPHS", "").strip().lower() in ("ascii", "legacy")
+    if not ascii_mode:
+        try:
+            "╭─│╰╯█░▁▂▃▄▅▆▇·—".encode(sys.stdout.encoding or "utf-8")
+        except (LookupError, UnicodeEncodeError):
+            ascii_mode = True
+    G = _Glyphs(ascii_mode)
+    width, _height = size_fn()
 
     hist = PrometheusHistory()
     base = args.url_pos or args.url_opt
@@ -1405,11 +1650,9 @@ def main(argv=None) -> int:
 
     # watch mode
     try:
-        watch(args, base, width, hist)
+        watch(args, base, size_fn, hist)
     except KeyboardInterrupt:
-        if sys.stdout.isatty():
-            sys.stdout.write("\x1b[0m\n")
-        return 0
+        return 0          # the painter already restored the cursor and colors
     return 0
 
 

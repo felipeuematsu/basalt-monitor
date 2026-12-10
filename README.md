@@ -11,12 +11,19 @@ não existe.
 
 ## O que mostra
 
+Template de painéis com borda, no estilo do strata monitor (colunas SERVING / PERFORMANCE /
+BATCHING à esquerda, HARDWARE / TASKS à direita, tabela RECENT REQUESTS em largura total):
+
 - **TASKS**: slots do engine rodando em paralelo (decoding / prefill / idle / preempted),
-  com tok/s por slot, progresso de prefill, contexto, fila de espera, models, swap e réplicas
-- **THROUGHPUT**: decode/prefill com histórico de 60s
-- **GPU**: por placa, VRAM (incl. split de experts/KV), util, temperatura, potência,
-  clocks, PCIe, expert slots
-- **MEMORY/CPU**, **SERVING**, **ENGINE** e **RECENT REQUESTS**
+  com tok/s individual por slot, sparkline de 60s, agente (api·model), progresso e fila
+- **PERFORMANCE**: velocidade total (tok/s), prefill, tendência com histórico de 60s e recordes
+- **SERVING**: modelo, estado, fila, **contexto preenchido** (meter) e fase
+- **HARDWARE**: por placa, **load %**, **temp**, potência, **VRAM usada/total (GiB)** com
+  meter; **RAM do sistema** com split e **experts em RAM**; **CPU % + cores + threads**;
+  **disco leitura/escrita MB/s** (o Basalt não amostra escrita: mostra "—")
+- **BATCHING / PARALLEL**: slots ocupados, fases, experts, espera mais antiga
+- **SESSION / ENGINE**: totais de vida, cache de conversa, VRAM livre
+- **RECENT REQUESTS**: id, estado, slot, prompt, saída, tok/s, duração e path
 
 ## Uso
 
@@ -40,8 +47,9 @@ Servidor com API key responde 401 sem autenticação: passe `--api-key` ou defin
 | `--model NOME` | fixa o serviço de um modelo (`?model=NOME`); usa polling |
 | `--prometheus` | lê o formato Prometheus (`basalt_*`) em vez de JSON |
 | `--interval N` | segundos de refresh no watch (padrão 1.0) |
-| `--width N` | largura de renderização (padrão: terminal, máx. 100) |
+| `--width N` | largura de renderização (padrão: terminal, máx. 160; ≥112 usa duas colunas) |
 | `--no-color` / `--color` | desliga / força cores ANSI |
+| `--ascii` | glifos e bordas ASCII (console legado que não mostra Unicode) |
 | `--timeout N` | timeout HTTP em segundos (padrão 5) |
 
 ## Testes

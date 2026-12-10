@@ -193,8 +193,10 @@ def t_wrong_key():
 
 def t_correct_key_once():
     rc, out, err = run_main([AUTH_BASE, "--once", "--no-color", "--api-key", TEST_KEY])
-    missing = [f for f in ("BASALT", "Blackwell", "Qwen4-35B-A3B", "VRAM", "GiB",
-                           "THROUGHPUT", "SERVING", "TASKS", "RECENT REQUESTS", "ENGINE")
+    missing = [f for f in ("BASALT / MONITOR", "Blackwell", "Qwen4-35B-A3B", "VRAM", "GiB",
+                           "PERFORMANCE", "SERVING", "TASKS", "RECENT REQUESTS", "ENGINE",
+                           "HARDWARE", "BATCHING / PARALLEL", "load", "experts in RAM",
+                           "cores /", "MB/s read")
                if f not in out]
     check("once with key renders full dashboard", rc == 0 and not missing,
           f"rc={rc} missing={missing} err={err.strip()[:100]}")
@@ -250,9 +252,9 @@ def t_looks_prometheus_units():
 def t_watch_live():
     text, rc = run_watch(AUTH_BASE, TEST_KEY, 2.8)
     frames = text.count("Ctrl-C to quit")
-    vals = re.findall(r"util\s+([\d.]+)%", text)
+    vals = re.findall(r"load\s+([\d.]+)%", text)
     check("watch mode draws multiple frames", frames >= 3, f"frames={frames} rc={rc}")
-    check("watch mode live refresh (values move)", len(set(vals)) > 1, f"distinct util values={len(set(vals))}")
+    check("watch mode live refresh (values move)", len(set(vals)) > 1, f"distinct load values={len(set(vals))}")
 
 
 def t_watch_401():
@@ -371,9 +373,11 @@ def t_tasks_render():
     text = bm.render(snap, 130)
     for frag in ("TASKS", "3/4 slots", "1 waiting", "decoding", "88.4 tok/s", "prefill",
                  "reading 3.2k/6.0k tok", "preempted", "cells wait in RAM", "idle, holds 1.0k tok",
-                 "queue", "1.5k tok (2.3s)", "ttft 0.42s", "draft 81%",
-                 "models", "M-odel (shown)", "Other (unloaded)"):
+                 "queue", "1.5k tok (2.3s)", "models", "M-odel (shown)", "Other (unloaded)"):
         check(f"tasks render: {frag!r}", frag in text, "" if frag in text else text[:300])
+    wide = bm.render(snap, 240)
+    for frag in ("ttft 0.42s", "draft 81%"):
+        check(f"tasks render wide: {frag!r}", frag in wide, "" if frag in wide else wide[:300])
     narrow = bm.render(snap, 70)
     check("tasks render survives a narrow terminal", "#0" in narrow and "decoding" in narrow)
 
@@ -381,15 +385,15 @@ def t_tasks_render():
 def t_watch_state_stream():
     text, rc = run_watch(AUTH_BASE, TEST_KEY, 3.6)
     frames = text.count("Ctrl-C to quit")
-    vals = re.findall(r"util\s+([\d.]+)%", text)
+    vals = re.findall(r"load\s+([\d.]+)%", text)
     check("watch follows the state stream and draws the TASKS board",
           "TASKS" in text and frames >= 3, f"frames={frames} rc={rc}")
-    check("watch stream live refresh (values move)", len(set(vals)) > 1, f"distinct util values={len(set(vals))}")
+    check("watch stream live refresh (values move)", len(set(vals)) > 1, f"distinct load values={len(set(vals))}")
 
 
 def t_watch_stream_fallback():
     text, rc = run_watch(NOSTREAM_BASE, None, 4.5)
-    dashboards = text.count("BASALT  resource monitor")
+    dashboards = text.count("BASALT / MONITOR")
     check("watch falls back to /metrics polling when the stream is missing",
           "falling back" in text and dashboards >= 2, f"rc={rc} dashboards={dashboards}")
 
@@ -419,13 +423,137 @@ def t_bounded_memory():
           and all(len(s) <= 60 for s in snap["history"]["slot_tok_s"]))
 
 
+# ---- strata-style template: essentials, height fitting, ascii mode, painter ------------------
+
+def t_essentials_render():
+    """The essential list: total + individual speed, GPU load/temp, VRAM used/total,
+    CPU % + cores + threads, disk read/write, context fill, experts in RAM, system RAM,
+    recent requests with id+slot, and the per-slot task list with elapsed time."""
+    import time as _t
+    frame = {
+        "engine": {"model": "M-odel", "max_context": 524288, "version": "0.7.2", "quant": "NVFP4",
+                   "expert_slots": 1028, "expert_total": 10240},
+        "live": {"state": "generating", "slots": {"total": 16, "active": 1}, "tok_s": 132.3,
+                 "prefill_tok_s_mean": 3133.8, "prompt_tokens": 200066, "phase": "thinking"},
+        "hardware": {"gpus": [{"index": 0, "util": 99, "mem_used": 11554521088,
+                               "mem_total": 12820938752, "temp": 70, "power": 104.6, "power_limit": 250.0}],
+                     "cpu": 53.2, "ram_used": 26800222208, "ram_total": 32175378432,
+                     "ram_parts": {"experts": 12882804736, "page_cache": 7954034688, "other": 13917417472},
+                     "disk_read_mb": 127.14},
+        "hardware_static": {"gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5070"}],
+                            "cpu_name": "AMD Ryzen 7 7800X3D 8-Core Processor", "cores": 8, "threads": 16,
+                            "cuda": "13.5"},
+        "history": {"tok_s": [100.0] * 60, "prefill_tok_s_mean": [], "gpus": [], "slot_tok_s": []},
+        "requests": [{"id": "r_6586", "slot": 14, "time": _t.time(), "path": "/v1/chat/completions",
+                      "duration_s": 171.7, "finish": "stop", "prompt_tokens": 233650,
+                      "output_tokens": 6651, "decode_tok_s": 38.9}],
+        "totals": {"requests": 6586, "prompt": 693318708, "written": 13053267,
+                   "reused": 515256361, "since": _t.time() - 86400 * 2.5},
+        "best": {}, "conversation": {},
+        "slots": [{"id": 0, "n_ctx": 524288, "is_processing": True, "state": "decoding", "tok_s": 132.3,
+                   "started": _t.time() - 65, "generated": 1003, "max_tokens": 4096,
+                   "prompt_tokens": 200066, "prefill_done": 200066, "ctx_used": 200066}],
+        "models": [{"id": "M-odel", "status": {"value": "loaded"}}],
+    }
+    snap = bm.parse_json(frame, "http://x")
+    bm.S = bm.Style(False)
+    text = bm.render(snap, 200)
+    for frag in ("BASALT / MONITOR", "GENERATING", "v0.7.2", "cuda 13.5",
+                 "Total", "132.3", "Prefill", "3133.8", "Phase", "thinking",
+                 "Context", "200.1k/524.3k",
+                 "load", "99%", "70°C", "105W/250W",
+                 "VRAM", "10.8/11.9 GiB",
+                 "experts in RAM", "12.0 GiB",
+                 "CPU", "53.2%", "8 cores / 16 threads", "AMD Ryzen 7 7800X3D",
+                 "Disk", "127.1 MB/s read", "write —",
+                 "Slots", "1/16", "experts 1,028/10,240", "quant NVFP4",
+                 "Done 6,586", "lifetime", "cache-hit 74%",
+                 "r_6586", "s14", "38.9",
+                 "#0", "decoding", "1m05s"):
+        check(f"essentials render: {frag!r}", frag in text, "" if frag in text else text[:400])
+
+
+def t_height_fit():
+    import time as _t
+    slots = [{"id": i, "n_ctx": 262144, "is_processing": i < 2,
+              "state": "decoding" if i < 2 else "idle",
+              "tok_s": 90.0 if i < 2 else None, "generated": 500 if i < 2 else None,
+              "max_tokens": 1024 if i < 2 else None, "prompt_tokens": 1200,
+              "prefill_done": 1200, "ctx_used": 1200 if i else None} for i in range(16)]
+    frame = {
+        "engine": {"model": "M-odel", "max_context": 262144, "version": "0.7.2"},
+        "live": {"state": "generating", "slots": {"total": 16, "active": 2}, "tok_s": 90.0, "queued": 0},
+        "hardware": {"gpus": [{"index": 0, "util": 80, "mem_used": 8 * 1024 ** 3,
+                               "mem_total": 12 * 1024 ** 3, "temp": 70, "power": 200, "power_limit": 400}],
+                     "cpu": 40.0, "ram_used": 16 * 1024 ** 3, "ram_total": 32 * 1024 ** 3,
+                     "ram_parts": {"experts": 8 * 1024 ** 3}, "disk_read_mb": 20.0},
+        "hardware_static": {"gpus": [{"index": 0, "name": "GPU"}], "cpu_name": "C", "cores": 8, "threads": 16},
+        "history": {"tok_s": [90.0] * 60, "prefill_tok_s_mean": [],
+                    "gpus": [{"index": 0, "util": [80.0] * 60}], "slot_tok_s": [[90.0] * 60] * 16},
+        "requests": [{"id": f"r_{i}", "slot": i, "time": _t.time(), "finish": "stop",
+                      "prompt_tokens": 100, "output_tokens": 10, "duration_s": 1.0} for i in range(8)],
+        "totals": {"requests": 10, "prompt": 1000, "written": 100, "since": _t.time() - 100},
+        "best": {}, "conversation": {"parked": 1, "bytes": 1024},
+        "slots": slots, "models": [{"id": "M-odel"}],
+    }
+    snap = bm.parse_json(frame, "http://x")
+    bm.S = bm.Style(False)
+    lines = None
+    for h in (24, 30, 45):
+        lines = bm.render_lines(snap, 120, height=h, fit=True)
+        check(f"frame fits height {h}", len(lines) <= h, f"n={len(lines)}")
+    check("footer survives fitting", "Ctrl-C to quit" in lines[-1], lines[-1][:60])
+    check("header survives fitting", any("BASALT / MONITOR" in l for l in lines[:5]))
+    full = bm.render_lines(snap, 120, height=None, fit=False)
+    check("unfitted render keeps everything (taller than 24)", len(full) > 24, f"n={len(full)}")
+
+
+def t_ascii_glyphs():
+    snap = bm.parse_json({"engine": {"model": "M"}, "live": {"state": "idle"}, "hardware": {},
+                          "hardware_static": {}, "history": {}, "requests": [], "totals": {},
+                          "best": {}, "conversation": {}, "models": [], "slots": []}, "http://x")
+    bm.S = bm.Style(False)
+    old = bm.G
+    try:
+        bm.G = bm._Glyphs(True)
+        text = bm.render(snap, 130)
+        check("ascii mode: plain borders and meters",
+              "+" in text and "|" in text and "╭" not in text and "█" not in text, text[:120])
+    finally:
+        bm.G = old
+
+
+def t_painter():
+    buf = io.StringIO()
+    p = bm.Painter()
+    p.tty = False
+    with contextlib.redirect_stdout(buf):
+        p.paint("A")
+        p.paint("A")
+        p.paint("B")
+    check("painter non-tty keeps every frame (logs)", buf.getvalue() == "A\nA\nB\n", repr(buf.getvalue()))
+    buf2 = io.StringIO()
+    p2 = bm.Painter()
+    p2.tty = True
+    with contextlib.redirect_stdout(buf2):
+        p2.begin()
+        p2.paint("FRAME1")
+        p2.paint("FRAME1")
+        p2.paint("FRAME2")
+        p2.end()
+    v = buf2.getvalue()
+    check("painter tty: hide cursor, skip identical, restore",
+          v.startswith("\x1b[?25l") and v.count("FRAME1") == 1 and "FRAME2" in v
+          and "\x1b[?25h\x1b[0m\n" in v, repr(v[:80]))
+
+
 for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
            t_prometheus_flag, t_auto_detect, t_looks_prometheus_units,
            t_watch_live, t_watch_401, t_conn_refused, t_404,
            t_sparse_payload, t_garbage_payload, t_format_units,
            t_state_stream_frames, t_state_stream_auth, t_metrics_no_slot_rows,
            t_tasks_render, t_watch_state_stream, t_watch_stream_fallback,
-           t_bounded_memory):
+           t_bounded_memory, t_essentials_render, t_height_fit, t_ascii_glyphs, t_painter):
     safe(fn.__name__, fn)
 
 passed = sum(1 for _, ok, _ in RESULTS if ok)
