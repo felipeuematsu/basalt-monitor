@@ -39,8 +39,9 @@ BATCHING à esquerda, HARDWARE / RESOURCES / TASKS à direita, tabela RECENT REQ
   experts / kv / other, slots de experts em cache), **RAM** (experts, page cache, other) e
   **SSD** (conversas estacionadas com bytes e evictions, spill de experts, leitura/escrita)
 - **BATCHING / PARALLEL**: slots ocupados, fases, experts, espera mais antiga
-- **SESSION / ENGINE / MODELS**: totais de vida, médias de latência, fatos do engine
-  (commit, quant, kv) e modelos do router com status/contexto. Com terminal alto, o espaço
+- **SESSION / ENGINE · MODELS**: totais de vida, médias de latência, fatos do engine
+  (commit, quant, kv) e modelos do router com status/contexto — ENGINE e MODELS são um
+  painel fundido (economiza 2 linhas de borda por stack). Com terminal alto, o espaço
   sobra preenchido: médias, fatos e mais slots ociosos entram no quadro (sem estourar a altura)
 - **RECENT REQUESTS**: id, estado, slot, prompt, saída, tok/s, duração e path — números
   alinhados à direita formando colunas; quando todos os pedidos compartilham o mesmo path,

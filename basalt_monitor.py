@@ -1666,6 +1666,9 @@ def _layout(snap: dict, width: int, cfg: dict, sizes: dict | None = None) -> lis
     sess = _sec_session(snap, li, cfg.get("sess"), full=bool(cfg.get("sess_full", False)))
     engp = _sec_engine(snap, li, cfg.get("eng"), full=bool(cfg.get("eng_full", False)))
     mods = _sec_models(snap, li, cfg.get("mods"))
+    # Round 2 (#4): ENGINE and MODELS are one panel — two boxes cost four border lines
+    # for what fits in three rows; the merge gives the rows back to the stacks
+    engmods = engp + mods
     hw = _sec_hardware(snap, ri, detail=bool(cfg.get("hw_detail", True)))
     res = _sec_resources(snap, ri, cfg.get("res"))
     tasks, tasks_title = _sec_tasks(snap, ri, cfg.get("tasks_cap"))
@@ -1674,8 +1677,8 @@ def _layout(snap: dict, width: int, cfg: dict, sizes: dict | None = None) -> lis
     if two:
         left = (_panel("SERVING", serving, lw) + _panel("PERFORMANCE", perf, lw)
                 + _panel("BATCHING / PARALLEL", batch, lw)
-                + _panel("SESSION", sess, lw) + _panel("ENGINE", engp, lw)
-                + _panel("MODELS", mods, lw))
+                + (_panel("ENGINE · MODELS", engmods, lw) if engmods else [])
+                + _panel("SESSION", sess, lw))
         right = (_panel("HARDWARE", hw, rw) + _panel("RESOURCES · LOCATION", res, rw)
                  + _panel(tasks_title, tasks, rw))
         if sizes is not None:
@@ -1686,8 +1689,8 @@ def _layout(snap: dict, width: int, cfg: dict, sizes: dict | None = None) -> lis
                 + _panel(tasks_title, tasks, width) + _panel("HARDWARE", hw, width)
                 + _panel("RESOURCES · LOCATION", res, width)
                 + _panel("BATCHING / PARALLEL", batch, width)
-                + _panel("SESSION", sess, width) + _panel("ENGINE", engp, width)
-                + _panel("MODELS", mods, width))
+                + _panel("SESSION", sess, width)
+                + (_panel("ENGINE · MODELS", engmods, width) if engmods else []))
     return header + body + _panel("RECENT REQUESTS", reqs, width) + [_footer_line(snap, width, note)]
 
 
@@ -1716,20 +1719,25 @@ def render_lines(snap: dict, width: int, height: int | None = None,
         dict(base_cfg, req=4),
         dict(base_cfg, req=2, tasks_cap=max(3, f0 - 2)),
         dict(base_cfg, req=0, tasks_cap=max(3, f0 - 4)),
-        dict(base_cfg, req=0, tasks_cap=max(2, f0 - 4), hw_detail=False, mods=0),
-        dict(base_cfg, req=0, tasks_cap=4, hw_detail=False, perf=2, batch=2, mods=0),
-        dict(base_cfg, req=0, tasks_cap=4, hw_detail=False, perf=2, batch=2, sess=1, mods=0),
+        dict(base_cfg, req=0, tasks_cap=max(2, f0 - 4), hw_detail=False, eng=0, mods=0),
+        dict(base_cfg, req=0, tasks_cap=4, hw_detail=False, perf=2, batch=2, eng=0, mods=0),
+        dict(base_cfg, req=0, tasks_cap=4, hw_detail=False, perf=2, batch=2, sess=1,
+             eng=0, mods=0),
         dict(base_cfg, req=0, tasks_cap=3, hw_detail=False, perf=2, batch=2, sess=1,
              eng=0, res=4, mods=0),
         dict(base_cfg, req=0, tasks_cap=2, hw_detail=False, perf=1, batch=0,
              sess=0, eng=0, res=3, mods=0),
     )
+    chosen = base_cfg
     for over in ladder:
         if len(lines) <= budget:
             break
+        chosen = over
         lines = _layout(snap, width, over)
     if len(lines) > budget:            # last resort: never exceed the screen
-        lines = lines[:budget - 1] + [_footer_line(snap, width, note)]
+        return lines[:budget - 1] + [_footer_line(snap, width, note)]
+    if len(lines) < budget:            # the ladder trimmed to fit; spend the leftover
+        return _fill(snap, width, budget, chosen, lines)
     return lines
 
 
