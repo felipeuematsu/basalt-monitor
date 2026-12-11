@@ -463,12 +463,12 @@ def t_essentials_render():
     for frag in ("BASALT / MONITOR", "GENERATING", "v0.7.2", "cuda 13.5",
                  "Total", "132.3", "Prefill", "3133.8", "Phase", "thinking",
                  "Context", "200.1k/524.3k",
-                 "load", "99%", "70°C", "105W/250W",
+                 "load", "99%", "70°C", "105/250W",
                  "VRAM", "10.8/11.9 GiB",
                  "RESOURCES", "0000:01:00.0", "experts 2.2 GiB", "kv 4.4 GiB",
                  "1,028 / 10,240", "experts 12.0 GiB", "page cache 7.4 GiB",
                  "parked 15 convs", "11.5 GiB", "evictions 62", "restored 75,343",
-                 "CPU", "53.2%", "8 cores / 16 threads", "AMD Ryzen 7 7800X3D",
+                 "CPU", "53%", "8 cores / 16 threads", "AMD Ryzen 7 7800X3D",
                  "Disk", "127.1 MB/s read", "write —",
                  "Slots", "1/16", "experts 1,028/10,240", "quant NVFP4",
                  "Done 6,586", "lifetime", "cache-hit 74%",
@@ -685,6 +685,132 @@ def t_fill_space():
           joined[-200:])
 
 
+def t_header_strip():
+    """The header answers the first question a monitor must ask — is this data fresh? —
+    with a state chip, a connection chip, and a fixed-field strip that drops fields from
+    the end of its priority list on narrow terminals instead of reshuffling."""
+    import time as _t
+    slots = [{"id": i, "n_ctx": 262144, "is_processing": i < 3,
+              "state": "decoding" if i < 3 else "idle",
+              "tok_s": 90.0 if i < 3 else None, "generated": 500 if i < 3 else None,
+              "max_tokens": 1024 if i < 3 else None, "prompt_tokens": 1200,
+              "prefill_done": 1200, "ctx_used": 1200 if i < 3 else None}
+             for i in range(16)]
+    frame = {
+        "engine": {"model": "M-odel", "max_context": 262144, "version": "0.7.2"},
+        "live": {"state": "generating", "slots": {"total": 16, "active": 3}, "tok_s": 98.0,
+                 "queued": 1, "queue_depth": 0},
+        "hardware": {"gpus": [{"index": 0, "util": 88, "mem_used": 6 * 1024 ** 3,
+                               "mem_total": 12 * 1024 ** 3, "temp": 81, "power": 200,
+                               "power_limit": 250}],
+                     "cpu": 40.0, "ram_used": 16 * 1024 ** 3, "ram_total": 32 * 1024 ** 3,
+                     "disk_read_mb": 20.0},
+        "hardware_static": {"gpus": [{"index": 0, "name": "GPU"}], "cpu_name": "C",
+                            "cores": 8, "threads": 16},
+        "history": {"tok_s": [50.0] + [98.0] * 59, "prefill_tok_s_mean": [],
+                    "gpus": [{"index": 0, "util": [60.0] * 30 + [88.0] * 30}],
+                    "slot_tok_s": []},
+        "requests": [], "totals": {"requests": 5, "prompt": 1000, "written": 100,
+                                   "since": _t.time() - 9000},
+        "best": {}, "conversation": {}, "slots": slots, "models": [{"id": "M-odel"}],
+    }
+    snap = bm.parse_json(frame, "http://x")
+    bm.S = bm.Style(False)
+    lines = bm.render_lines(snap, 120, fit=False, conn="live", fresh_s=1.0)
+    head, strip = lines[1], lines[2]
+    check("header state chip", "▣ GENERATING" in head, head)
+    check("connection chip live", "● live" in head, head)
+    for frag in ("98.0", "tok/s", "▲", "queue 0/1", "GPU0 88%", "slots 3/16",
+                 "VRAM 50%", "lifetime 2.5h"):
+        check(f"strip field {frag!r}", frag in strip, strip)
+    stale = bm.render_lines(snap, 120, fit=False, conn="live", fresh_s=20.0)
+    check("stale data says STALE", "STALE" in stale[1], stale[1])
+    narrow = bm.render_lines(snap, 70, fit=False, conn="poll", fresh_s=1.0)
+    check("narrow strip drops lifetime first, keeps speed",
+          "tok/s" in narrow[2] and "lifetime" not in narrow[2], narrow[2])
+    plain = bm.render_lines(snap, 120, fit=False)
+    check("no connection chip without connection info",
+          "●" not in plain[1] and "○" not in plain[1], plain[1])
+
+
+def t_color_bands():
+    """One threshold table for every percentage (Dord's #2): load, temp and power share
+    the same language; idle is rest (dim), never 'active green'; done requests recede."""
+    check("load bands", (bm._load_color(90), bm._load_color(75), bm._load_color(30),
+                         bm._load_color(10), bm._load_color(None))
+          == ("bright_red", "yellow", "white", "dim", "bright_black"))
+    check("temp bands", (bm._temp_color(95), bm._temp_color(82), bm._temp_color(60),
+                         bm._temp_color(None))
+          == ("bright_red", "yellow", "white", "bright_black"))
+    check("power bands", (bm._power_color(90), bm._power_color(72), bm._power_color(40))
+          == ("bright_red", "yellow", "white"))
+    check("idle server state is rest, not active", bm.state_color("idle") == "dim")
+    check("done requests recede, errors shout",
+          bm._REQ_COLORS["done"] == "dim" and bm._REQ_COLORS["error"] == "bright_red")
+
+
+def t_fixed_columns():
+    """Hardware meters start at the same column in every row (Dord's #3); request numbers
+    are right-aligned so they form columns; a shared path is printed once in the header."""
+    import re
+    import time as _t
+    frame = {
+        "engine": {"model": "M", "max_context": 262144},
+        "live": {"state": "generating", "slots": {"total": 1, "active": 1}, "tok_s": 90.0},
+        "hardware": {"gpus": [{"index": 0, "util": 88, "mem_used": 6 * 1024 ** 3,
+                               "mem_total": 12 * 1024 ** 3, "temp": 81, "power": 200,
+                               "power_limit": 250,
+                               "vram_parts": {"experts": 2 * 1024 ** 3, "kv": 3 * 1024 ** 3,
+                                              "other": 1 * 1024 ** 3}},
+                              {"index": 1, "util": 40, "mem_used": 4 * 1024 ** 3,
+                               "mem_total": 12 * 1024 ** 3, "temp": 60, "power": 100,
+                               "power_limit": 250,
+                               "vram_parts": {"experts": 1 * 1024 ** 3, "kv": 2 * 1024 ** 3,
+                                              "other": 1 * 1024 ** 3}}],
+                     "cpu": 40.0, "ram_used": 16 * 1024 ** 3, "ram_total": 32 * 1024 ** 3,
+                     "disk_read_mb": 20.0},
+        "hardware_static": {"gpus": [{"index": 0, "name": "GPU A", "bus": "0000:01:00.0"},
+                                     {"index": 1, "name": "GPU B", "bus": "0000:4a:00.0"}],
+                            "cpu_name": "C", "cores": 8, "threads": 16},
+        "history": {"tok_s": [], "prefill_tok_s_mean": [], "gpus": [], "slot_tok_s": []},
+        "requests": [{"id": "r_1", "slot": 0, "time": _t.time(), "finish": "stop",
+                      "prompt_tokens": 228, "output_tokens": 586, "duration_s": 6.0,
+                      "path": "/v1/chat/completions"},
+                     {"id": "r_2", "slot": 1, "time": _t.time(), "finish": "stop",
+                      "prompt_tokens": 3300, "output_tokens": 60, "duration_s": 79.0,
+                      "path": "/v1/chat/completions"}],
+        "totals": {}, "best": {}, "conversation": {},
+        "slots": [{"id": 0, "n_ctx": 262144, "is_processing": True, "state": "decoding",
+                   "tok_s": 90.0, "generated": 500, "max_tokens": 1024,
+                   "prompt_tokens": 1200, "prefill_done": 1200, "ctx_used": 1200}],
+        "models": [{"id": "M"}],
+    }
+    snap = bm.parse_json(frame, "http://x")
+    bm.S = bm.Style(False)
+    lines = bm.render_lines(snap, 160, fit=False)
+    offs = set()
+    for l in lines:
+        for label in ("load", "VRAM", "RAM"):
+            m = re.search(r"\b" + label + r"\b", l)
+            if not m:
+                continue
+            tail = l[m.end():]
+            b = tail.find("█")
+            if b >= 0:
+                offs.add((b, 11 - len(label)))     # bar must start 11-len(label) cells after it
+    check("hardware meters share one column", bool(offs) and all(b == e for b, e in offs),
+          str(offs))
+    rows = [l for l in lines if re.search(r"\br_[12]\b", l)]
+    check("both request rows present", len(rows) == 2, str(rows))
+    if len(rows) == 2:
+        e1 = rows[0].rfind("228") + 3
+        e2 = rows[1].rfind("3.3k") + 4
+        check("request numbers right-align (same end column)", e1 == e2, f"{e1} vs {e2}")
+    path_lines = [l for l in lines if "/v1/" in l]
+    check("shared path printed once, in the header",
+          len(path_lines) == 1 and "r_" not in path_lines[0], str(path_lines[:1]))
+
+
 for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
            t_prometheus_flag, t_auto_detect, t_looks_prometheus_units,
            t_watch_live, t_watch_401, t_conn_refused, t_404,
@@ -692,7 +818,8 @@ for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
            t_state_stream_frames, t_state_stream_auth, t_metrics_no_slot_rows,
            t_tasks_render, t_watch_state_stream, t_watch_stream_fallback,
            t_bounded_memory, t_essentials_render, t_height_fit, t_ascii_glyphs, t_painter,
-           t_frame_alignment, t_layout_stability, t_fill_space):
+           t_frame_alignment, t_layout_stability, t_fill_space,
+           t_header_strip, t_color_bands, t_fixed_columns):
     safe(fn.__name__, fn)
 
 passed = sum(1 for _, ok, _ in RESULTS if ok)

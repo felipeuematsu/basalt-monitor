@@ -14,15 +14,24 @@ não existe.
 Template de painéis com borda, no estilo do strata monitor (colunas SERVING / PERFORMANCE /
 BATCHING à esquerda, HARDWARE / RESOURCES / TASKS à direita, tabela RECENT REQUESTS em largura total):
 
+- **Header**: nome, chip de estado (▣ GENERATING / IDLE / LOADING n%), chip de conexão
+  (● live / ○ poll / × offline) com o horário ou `STALE` quando o dado envelhece, e uma
+  faixa de campos fixos — tok/s, fila, GPU mais quente, slots, VRAM, lifetime — com
+  tendência ▲/▼ sobre a janela de 60s do servidor. Terminal estreito corta campos do fim
+  da lista de prioridade (lifetime primeiro, velocidade por último); a ordem nunca embaralha
+- **HARDWARE**: grade fixa — medidor de load/VRAM/RAM começa na mesma coluna em toda linha;
+  por placa, **load %**, **temp**, potência (`105/250W`), **VRAM usada/total (GiB)**;
+  **RAM do sistema**; **CPU % + cores + threads**; **disco leitura/escrita MB/s**
+  (o Basalt não amostra escrita: mostra "—")
+- **Cor com uma só linguagem** para toda a tela: acima de 85% fica vermelho, 70-85% amarelo,
+  valores quietos recuam (dim); `idle` do servidor é descanso (dim), nunca "verde ativo";
+  pedidos `done` recuam e `error` grita
 - **TASKS**: slots do engine rodando em paralelo (decoding / prefill / idle / preempted),
   com tok/s individual por slot, sparkline de 60s, agente (api·model), progresso e fila.
   O quadro tem altura limitada pelo tamanho do terminal; o excedente vira "+N more", então
   o conjunto de painéis não pisca conforme a carga muda
 - **PERFORMANCE**: velocidade total (tok/s), prefill, tendência com histórico de 60s e recordes
 - **SERVING**: modelo, estado, fila, **contexto preenchido** (meter) e fase
-- **HARDWARE**: por placa, **load %**, **temp**, potência, **VRAM usada/total (GiB)** com
-  meter; **RAM do sistema**; **CPU % + cores + threads**; **disco leitura/escrita MB/s**
-  (o Basalt não amostra escrita: mostra "—")
 - **RESOURCES · LOCATION**: onde cada recurso vive: **VRAM** por placa (bus PCI, split
   experts / kv / other, slots de experts em cache), **RAM** (experts, page cache, other) e
   **SSD** (conversas estacionadas com bytes e evictions, spill de experts, leitura/escrita)
@@ -30,7 +39,9 @@ BATCHING à esquerda, HARDWARE / RESOURCES / TASKS à direita, tabela RECENT REQ
 - **SESSION / ENGINE / MODELS**: totais de vida, médias de latência, fatos do engine
   (commit, quant, kv) e modelos do router com status/contexto. Com terminal alto, o espaço
   sobra preenchido: médias, fatos e mais slots ociosos entram no quadro (sem estourar a altura)
-- **RECENT REQUESTS**: id, estado, slot, prompt, saída, tok/s, duração e path
+- **RECENT REQUESTS**: id, estado, slot, prompt, saída, tok/s, duração e path — números
+  alinhados à direita formando colunas; quando todos os pedidos compartilham o mesmo path,
+  ele aparece uma vez no cabeçalho da tabela em vez de repetir linha a linha
 
 ## Uso
 
@@ -62,7 +73,7 @@ Servidor com API key responde 401 sem autenticação: passe `--api-key` ou defin
 ## Testes
 
 ```bash
-python3 run_tests.py    # 68 testes contra mock_basalt.py, sem servidor real
+python3 run_tests.py    # 162 testes contra mock_basalt.py, sem servidor real
 python3 mock_basalt.py  # servidor fake para teste manual: SSE, 4 slots paralelos, fila
 ```
 
