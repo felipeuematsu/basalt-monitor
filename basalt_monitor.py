@@ -1669,6 +1669,10 @@ def _layout(snap: dict, width: int, cfg: dict, sizes: dict | None = None) -> lis
     # Round 2 (#4): ENGINE and MODELS are one panel — two boxes cost four border lines
     # for what fits in three rows; the merge gives the rows back to the stacks
     engmods = engp + mods
+    # F6: the title adapts to the content — a router without models shows engine facts
+    # only, and a fixed 'ENGINE · MODELS' would promise models that aren't there. Model
+    # presence is router config, not live load, so in practice the title is stable.
+    engmods_title = "ENGINE · MODELS" if mods else "ENGINE"
     hw = _sec_hardware(snap, ri, detail=bool(cfg.get("hw_detail", True)))
     res = _sec_resources(snap, ri, cfg.get("res"))
     tasks, tasks_title = _sec_tasks(snap, ri, cfg.get("tasks_cap"))
@@ -1677,7 +1681,7 @@ def _layout(snap: dict, width: int, cfg: dict, sizes: dict | None = None) -> lis
     if two:
         left = (_panel("SERVING", serving, lw) + _panel("PERFORMANCE", perf, lw)
                 + _panel("BATCHING / PARALLEL", batch, lw)
-                + (_panel("ENGINE · MODELS", engmods, lw) if engmods else [])
+                + (_panel(engmods_title, engmods, lw) if engmods else [])
                 + _panel("SESSION", sess, lw))
         right = (_panel("HARDWARE", hw, rw) + _panel("RESOURCES · LOCATION", res, rw)
                  + _panel(tasks_title, tasks, rw))
@@ -1690,7 +1694,7 @@ def _layout(snap: dict, width: int, cfg: dict, sizes: dict | None = None) -> lis
                 + _panel("RESOURCES · LOCATION", res, width)
                 + _panel("BATCHING / PARALLEL", batch, width)
                 + _panel("SESSION", sess, width)
-                + (_panel("ENGINE · MODELS", engmods, width) if engmods else []))
+                + (_panel(engmods_title, engmods, width) if engmods else []))
     return header + body + _panel("RECENT REQUESTS", reqs, width) + [_footer_line(snap, width, note)]
 
 

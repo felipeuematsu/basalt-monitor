@@ -895,6 +895,12 @@ def t_engine_models_merge():
               str(sorted(titles)))
         check(f"{label}: no separate ENGINE / MODELS panels",
               "ENGINE" not in titles and "MODELS" not in titles, str(sorted(titles)))
+    # F6: with no models the panel must not promise them — adaptive title
+    snap_nom = bm.parse_json(dict(frame, models=[]), "http://x")
+    titles = set(re.findall(r"╭─ (.+?) ─", "\n".join(
+        bm.render_lines(snap_nom, 120, fit=False))))
+    check("no models: title says ENGINE, never promises MODELS",
+          "ENGINE" in titles and "ENGINE · MODELS" not in titles, str(sorted(titles)))
 
 
 for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
