@@ -25,7 +25,10 @@ BATCHING à esquerda, HARDWARE / RESOURCES / TASKS à direita, tabela RECENT REQ
   (o Basalt não amostra escrita: mostra "—")
 - **Cor com uma só linguagem** para toda a tela: acima de 85% fica vermelho, 70-85% amarelo,
   valores quietos recuam (dim); `idle` do servidor é descanso (dim), nunca "verde ativo";
-  pedidos `done` recuam e `error` grita
+  pedidos `done` recuam e `error` grita. As faixas de temperatura (≥80/>90 °C) são
+  intencionalmente diferentes das de carga (≥70/>85%): escalas físicas diferentes, mesma
+  linguagem. Setas de tendência têm polaridade por campo: tok/s subindo = verde; carga
+  subindo = amarelo (aproxima do vermelho), caindo = recua
 - **TASKS**: slots do engine rodando em paralelo (decoding / prefill / idle / preempted),
   com tok/s individual por slot, sparkline de 60s, agente (api·model), progresso e fila.
   O quadro tem altura limitada pelo tamanho do terminal; o excedente vira "+N more", então

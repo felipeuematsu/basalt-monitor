@@ -811,6 +811,49 @@ def t_fixed_columns():
           len(path_lines) == 1 and "r_" not in path_lines[0], str(path_lines[:1]))
 
 
+def t_strip_polarity():
+    """Dord's round-1 fixes: trend arrows carry per-field polarity (F1), the tok/s anchor
+    never moves between idle and generating (F2), and an empty queue reads 'queue 0' (F3)."""
+    base = {
+        "engine": {"model": "M", "max_context": 262144},
+        "hardware": {"gpus": [{"index": 0, "util": 50, "mem_used": 4 * 1024 ** 3,
+                               "mem_total": 12 * 1024 ** 3}],
+                     "cpu": 20.0, "ram_used": 8 * 1024 ** 3, "ram_total": 32 * 1024 ** 3},
+        "hardware_static": {"gpus": [{"index": 0, "name": "GPU"}], "cpu_name": "C",
+                            "cores": 8, "threads": 16},
+        "history": {"tok_s": [], "prefill_tok_s_mean": [], "gpus": [], "slot_tok_s": []},
+        "requests": [], "totals": {}, "best": {}, "conversation": {}, "slots": [],
+        "models": [],
+    }
+    busy = dict(base, live={"state": "generating", "slots": {"total": 4, "active": 1},
+                            "tok_s": 98.0, "queued": 2, "queue_depth": 0})
+    idle = dict(base, live={"state": "idle", "slots": {"total": 4, "active": 0},
+                            "tok_s": None, "queued": 0, "queue_depth": 0})
+    snap_busy = bm.parse_json(busy, "http://x")
+    snap_idle = bm.parse_json(idle, "http://x")
+    bm.S = bm.Style(False)
+    strip_b = bm.render_lines(snap_busy, 120, fit=False)[2]
+    strip_i = bm.render_lines(snap_idle, 120, fit=False)[2]
+    check("idle keeps the tok/s anchor in the same column",
+          "0.0 tok/s" in strip_i and strip_i.index("tok/s") == strip_b.index("tok/s"),
+          f"idle={strip_i!r} busy={strip_b!r}")
+    check("empty queue reads 'queue 0'", "queue 0 ·" in strip_i, strip_i)
+    check("waiting queue shows the pair", "queue 0/2" in strip_b, strip_b)
+    old_g = bm.G
+    try:
+        bm.G = bm._Glyphs(False)   # ascii glyphs: deterministic comparison
+        check("speed trend: up green, down yellow",
+              bm._trend_color(False, bm.G.up) == "bright_green"
+              and bm._trend_color(False, bm.G.down) == "yellow")
+        check("load trend: up yellow (toward red), down dim (recedes)",
+              bm._trend_color(True, bm.G.up) == "yellow"
+              and bm._trend_color(True, bm.G.down) == "dim")
+        check("no arrow, no colour", bm._trend_color(False, "") == ""
+              and bm._trend_color(True, "") == "")
+    finally:
+        bm.G = old_g
+
+
 for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
            t_prometheus_flag, t_auto_detect, t_looks_prometheus_units,
            t_watch_live, t_watch_401, t_conn_refused, t_404,
@@ -819,7 +862,7 @@ for fn in (t_no_key, t_wrong_key, t_correct_key_once, t_model_flag, t_json_mode,
            t_tasks_render, t_watch_state_stream, t_watch_stream_fallback,
            t_bounded_memory, t_essentials_render, t_height_fit, t_ascii_glyphs, t_painter,
            t_frame_alignment, t_layout_stability, t_fill_space,
-           t_header_strip, t_color_bands, t_fixed_columns):
+           t_header_strip, t_color_bands, t_fixed_columns, t_strip_polarity):
     safe(fn.__name__, fn)
 
 passed = sum(1 for _, ok, _ in RESULTS if ok)

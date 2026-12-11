@@ -975,6 +975,9 @@ def _load_color(v) -> str:
 
 
 def _temp_color(v) -> str:
+    # F4: the temperature bands (>=80 / >90 °C) are deliberately different from the load
+    # bands (>=70 / >85 %): different physical scales, same language (white -> yellow ->
+    # bright_red). Do not "fix" one to match the other.
     if v is None:
         return "bright_black"
     return "bright_red" if v > 90 else "yellow" if v >= 80 else "white"
@@ -1025,6 +1028,18 @@ def _trend(vals) -> str:
     return G.up if r >= 1.08 else G.down if r <= 0.92 else ""
 
 
+def _trend_color(load: bool, tr: str) -> str:
+    """Arrow colour with per-field polarity (Dord F1): for throughput a rise is good
+    (bright_green) and a drop asks attention (yellow); for load the language is the one
+    _load_color already uses — a rise heads toward the red bands (yellow), a drop
+    recedes (dim). Same glyph, same direction, honest valence per field."""
+    if not tr:
+        return ""
+    if load:
+        return "yellow" if tr == G.up else "dim"
+    return "bright_green" if tr == G.up else "yellow"
+
+
 def _strip_line(snap: dict, width: int) -> str:
     """The header's fixed-field strip: the numbers that matter now, in one deterministic
     order. Narrow terminals drop fields from the end of the priority list (lifetime
@@ -1036,19 +1051,24 @@ def _strip_line(snap: dict, width: int) -> str:
     hist_g = {h.get("index"): h for h in (hist.get("gpus") or [])}
     fields = []
     tok = live.get("tok_s")
-    if tok is not None:
-        tr = _trend(hist.get("tok_s"))
+    tr = _trend(hist.get("tok_s"))
+    if tok is None:
+        # F2: the field never disappears — the strip's left anchor stays put between
+        # idle and generating, and 0.0 in dim is honest (nothing is being generated)
+        fields.append(S(f"{0.0:6.1f}", "dim") + S(" tok/s", "dim"))
+    else:
         fields.append(S(f"{tok:6.1f}", "bold", "bright_green") + S(" tok/s", "dim")
-                     + (S(" " + tr, "bright_green" if tr == G.up else "yellow") if tr else ""))
-    qd, queued = live.get("queue_depth"), live.get("queued")
-    if qd is not None or queued:
-        fields.append(S("queue ", "dim") + f"{int(qd or 0)}/{int(queued or 0)}")
+                     + (S(" " + tr, _trend_color(False, tr)) if tr else ""))
+    # F3: 'queue 0' when nothing waits (fewer digits for the eye), the pair when it does
+    qd_i, queued_i = int(live.get("queue_depth") or 0), int(live.get("queued") or 0)
+    fields.append(S("queue ", "dim")
+                 + (str(qd_i) if qd_i == queued_i == 0 else f"{qd_i}/{queued_i}"))
     hot = max((g for g in gpus if g.get("util") is not None),
               key=lambda g: g["util"], default=None)
     if hot is not None:
         tr = _trend((hist_g.get(hot.get("index")) or {}).get("util"))
         fields.append(S(f"GPU{hot.get('index')} ", "dim") + S(f"{hot['util']:.0f}%", _load_color(hot["util"]))
-                     + (S(" " + tr, "bright_green" if tr == G.up else "yellow") if tr else ""))
+                     + (S(" " + tr, _trend_color(True, tr)) if tr else ""))
     a, t = live.get("slots_active"), live.get("slots_total")
     if t:
         fields.append(S("slots ", "dim") + f"{int(a or 0)}/{int(t)}")
@@ -1293,6 +1313,8 @@ def _sec_hardware(snap: dict, inner: int, detail: bool = True) -> list:
         name = str(g.get("name") or f"GPU {idx}")
         head = S(f"GPU {idx}", "bold") + " · " + S(clip(name, max(8, inner - 10)), "bright_white")
         if g.get("throttle"):
+            # F5: thermal throttle stays yellow — the hardware is protecting itself and
+            # the server keeps serving; red is reserved for critical (errors, STALE, >85%)
             head += S(f"  !! {g['throttle']}", "yellow")
         lines.append(head)
         util, temp, power, plim = g.get("util"), g.get("temp"), g.get("power"), g.get("power_limit")
