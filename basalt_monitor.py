@@ -2160,8 +2160,11 @@ def render_lines(snap: dict, width: int, height: int | None = None,
                 state_bar=False, cards=False)
     # the ladder trims in a fixed order by size: the per-card strip first (its figures
     # live in the tiles), then the cheap top decorations (gap, rule, sparklines, strip,
-    # state bar), then the request rows, then the boards. The strata top's signal rows
-    # (head, state) and the bottom's bars+table survive as long as the panels can give.
+    # state bar), then the request rows, then the boards. Judgment call (F7): at narrow
+    # widths the requests table is the first content to go — TASKS keeps the live
+    # per-slot state, the table is history, and --json carries every field. The signal
+    # rows (head, state) and the bars always survive; the deep rungs keep a minimal
+    # SESSION so the left column is never empty (F8).
     deco = dict(cards=False, top_gap=False, rule=False, tile_spark=False)
     ladder = (
         dict(base_cfg, cards=False),
@@ -2182,10 +2185,10 @@ def render_lines(snap: dict, width: int, height: int | None = None,
                           "tasks_cap": 3, "batch": 1, "res": 3, "eng": 0, "mods": 0,
                           "bars": 2}),
         dict(base_cfg, **{**deco, "strip": False, "state_bar": False, "req": 0,
-                          "tasks_cap": 2, "batch": 0, "sess": 0, "res": 2, "eng": 0,
+                          "tasks_cap": 2, "batch": 0, "sess": 1, "res": 2, "eng": 0,
                           "mods": 0, "bars": 1}),
-        dict(bare, req=0, tasks_cap=2, batch=0, sess=0, res=2),
-        dict(bare, req=0, tasks_cap=1, batch=0, sess=0, res=0, eng=0, mods=0, bars=2),
+        dict(bare, req=0, tasks_cap=2, batch=0, sess=1, res=2),
+        dict(bare, req=0, tasks_cap=1, batch=0, sess=1, res=0, eng=0, mods=0, bars=2),
     )
     chosen = base_cfg
     for over in ladder:
