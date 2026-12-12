@@ -194,9 +194,9 @@ def t_wrong_key():
 def t_correct_key_once():
     rc, out, err = run_main([AUTH_BASE, "--once", "--no-color", "--api-key", TEST_KEY])
     missing = [f for f in ("BASALT / MONITOR", "Blackwell", "Qwen4-35B-A3B", "VRAM", "GiB",
-                           "PERFORMANCE", "SERVING", "TASKS", "RECENT REQUESTS", "ENGINE",
-                           "HARDWARE", "RESOURCES", "BATCHING / PARALLEL", "load",
-                           "cores /", "MB/s read", "expert spill", "parked 3 convs")
+                          "Speed", "GPU load", "Disk read", "Model state", "TASKS",
+                          "Recent requests", "ENGINE", "RESOURCES", "BATCHING / PARALLEL",
+                          "MB/s read", "expert spill", "parked 3 convs", "cores")
                if f not in out]
     check("once with key renders full dashboard", rc == 0 and not missing,
           f"rc={rc} missing={missing} err={err.strip()[:100]}")
@@ -252,7 +252,7 @@ def t_looks_prometheus_units():
 def t_watch_live():
     text, rc = run_watch(AUTH_BASE, TEST_KEY, 2.8)
     frames = text.count("Ctrl-C to quit")
-    vals = re.findall(r"load\s+([\d.]+)%", text)
+    vals = re.findall(r"│ (\d+) %", text)       # GPU-load / CPU tile values (tiles always draw)
     check("watch mode draws multiple frames", frames >= 3, f"frames={frames} rc={rc}")
     check("watch mode live refresh (values move)", len(set(vals)) > 1, f"distinct load values={len(set(vals))}")
 
@@ -372,8 +372,8 @@ def t_tasks_render():
     bm.S = bm.Style(False)
     text = bm.render(snap, 130)
     for frag in ("TASKS", "3/4 slots", "1 waiting", "decoding", "88.4 tok/s", "prefill",
-                 "reading 3.2k/6.0k tok", "preempted", "cells wait in RAM", "idle, holds 1.0k tok",
-                 "queue", "1.5k tok (2.3s)", "models", "M-odel (shown)", "Other (unloaded)"):
+                 "reading 3.2k/6.0k tok", "preempted", "cells wait in RAM", "holds 1.0k tok",
+                 "queue", "1.5k tok (2.3s)", "MODELS", "loaded", "unloaded"):
         check(f"tasks render: {frag!r}", frag in text, "" if frag in text else text[:300])
     wide = bm.render(snap, 240)
     for frag in ("ttft 0.42s", "draft 81%"):
@@ -385,7 +385,7 @@ def t_tasks_render():
 def t_watch_state_stream():
     text, rc = run_watch(AUTH_BASE, TEST_KEY, 3.6)
     frames = text.count("Ctrl-C to quit")
-    vals = re.findall(r"load\s+([\d.]+)%", text)
+    vals = re.findall(r"│ (\d+) %", text)       # GPU-load / CPU tile values (tiles always draw)
     check("watch follows the state stream and draws the TASKS board",
           "TASKS" in text and frames >= 3, f"frames={frames} rc={rc}")
     check("watch stream live refresh (values move)", len(set(vals)) > 1, f"distinct load values={len(set(vals))}")
@@ -426,9 +426,10 @@ def t_bounded_memory():
 # ---- strata-style template: essentials, height fitting, ascii mode, painter ------------------
 
 def t_essentials_render():
-    """The essential list: total + individual speed, GPU load/temp, VRAM used/total,
-    CPU % + cores + threads, disk read/write, context fill, experts in RAM, system RAM,
-    recent requests with id+slot, and the per-slot task list with elapsed time."""
+    """The essential list: live speed, GPU load/temp, VRAM used/total, CPU % + cores +
+    threads, disk read, context fill, experts in VRAM/RAM, system RAM, the recent-requests
+    table and the per-slot task list with elapsed time. strata's table columns are TIME
+    STATUS PROMPT REUSED OUTPUT TOK/S DURATION — the request id and slot stay in --json."""
     import time as _t
     frame = {
         "engine": {"model": "M-odel", "max_context": 524288, "version": "0.7.2", "quant": "NVFP4",
@@ -460,19 +461,18 @@ def t_essentials_render():
     snap = bm.parse_json(frame, "http://x")
     bm.S = bm.Style(False)
     text = bm.render(snap, 200)
-    for frag in ("BASALT / MONITOR", "GENERATING", "v0.7.2", "cuda 13.5",
-                 "Total", "132.3", "Prefill", "3133.8", "Phase", "thinking",
-                 "Context", "200.1k/524.3k",
-                 "load", "99%", "70°C", "105/250W",
-                 "VRAM", "10.8/11.9 GiB",
+    for frag in ("BASALT / MONITOR", "Generating", "thinking", "v0.7.2", "cuda 13.5",
+                 "132.3", "Context fill", "235K / 512K",
+                 "GPU load", "99%", "70 °C", "105 W", "of 250 W limit",
+                 "VRAM", "10.8 / 12 GB",
                  "RESOURCES", "0000:01:00.0", "experts 2.2 GiB", "kv 4.4 GiB",
-                 "1,028 / 10,240", "experts 12.0 GiB", "page cache 7.4 GiB",
+                 "1,028", "experts 12.0 GiB", "page cache 7.4 GiB",
                  "parked 15 convs", "11.5 GiB", "evictions 62", "restored 75,343",
-                 "CPU", "53%", "8 cores / 16 threads", "AMD Ryzen 7 7800X3D",
-                 "Disk", "127.1 MB/s read", "write —",
+                 "CPU", "53 %", "8 cores · 16 threads", "AMD Ryzen 7 7800X3D",
+                 "Disk read", "127.1 MB/s read", "write —",
                  "Slots", "1/16", "experts 1,028/10,240", "quant NVFP4",
                  "Done 6,586", "lifetime", "cache-hit 74%",
-                 "r_6586", "s14", "38.9",
+                 "Recent requests", "38.9",
                  "#0", "decoding", "1m05s"):
         check(f"essentials render: {frag!r}", frag in text, "" if frag in text else text[:400])
 
@@ -680,9 +680,13 @@ def t_fill_space():
           f"{len(tall)} vs {len(short)}")
     check("filled frame never exceeds the terminal", len(tall) <= 44, str(len(tall)))
     check("short frame trims instead of overflowing", len(short) <= 26, str(len(short)))
-    joined = "\n".join(tall)
-    check("fill adds session averages when there is room", "avg prompt" in joined,
-          joined[-200:])
+    # with 16 slots the base frame already fills 44 rows, so the fill check runs on a
+    # 4-slot box: there the leftover height is real and session averages must appear
+    snap_small = bm.parse_json(dict(frame, slots=slots[:4]), "http://x")
+    filled = bm.render_lines(snap_small, 120, height=44)
+    check("fill adds session averages when there is room",
+          "avg prompt" in "\n".join(filled),
+          "\n".join(filled)[-200:])
 
 
 def t_header_strip():
@@ -717,20 +721,20 @@ def t_header_strip():
     snap = bm.parse_json(frame, "http://x")
     bm.S = bm.Style(False)
     lines = bm.render_lines(snap, 120, fit=False, conn="live", fresh_s=1.0)
-    head, strip = lines[1], lines[2]
-    check("header state chip", "▣ GENERATING" in head, head)
+    head, strip = lines[0], lines[1]
+    check("head carries the state", "● Generating" in head, head)
     check("connection chip live", "● live" in head, head)
     for frag in ("98.0", "tok/s", "▲", "queue 0/1", "GPU0 88%", "slots 3/16",
                  "VRAM 50%", "lifetime 2.5h"):
         check(f"strip field {frag!r}", frag in strip, strip)
     stale = bm.render_lines(snap, 120, fit=False, conn="live", fresh_s=20.0)
-    check("stale data says STALE", "STALE" in stale[1], stale[1])
+    check("stale data says STALE", "STALE" in stale[0], stale[0])
     narrow = bm.render_lines(snap, 70, fit=False, conn="poll", fresh_s=1.0)
     check("narrow strip drops lifetime first, keeps speed",
-          "tok/s" in narrow[2] and "lifetime" not in narrow[2], narrow[2])
+          "tok/s" in narrow[1] and "lifetime" not in narrow[1], narrow[1])
     plain = bm.render_lines(snap, 120, fit=False)
     check("no connection chip without connection info",
-          "●" not in plain[1] and "○" not in plain[1], plain[1])
+          "[●" not in plain[0] and "[○" not in plain[0] and "[×" not in plain[0], plain[0])
 
 
 def t_color_bands():
@@ -750,8 +754,9 @@ def t_color_bands():
 
 
 def t_fixed_columns():
-    """Hardware meters start at the same column in every row (Dord's #3); request numbers
-    are right-aligned so they form columns; a shared path is printed once in the header."""
+    """The tile grid shares its column starts between the two rows (fixed by width, Dord's
+    #3); request numbers are right-aligned so they form columns; a shared path is printed
+    once in the table's title."""
     import re
     import time as _t
     frame = {
@@ -788,23 +793,16 @@ def t_fixed_columns():
     snap = bm.parse_json(frame, "http://x")
     bm.S = bm.Style(False)
     lines = bm.render_lines(snap, 160, fit=False)
-    offs = set()
-    for l in lines:
-        for label in ("load", "VRAM", "RAM"):
-            m = re.search(r"\b" + label + r"\b", l)
-            if not m:
-                continue
-            tail = l[m.end():]
-            b = tail.find("█")
-            if b >= 0:
-                offs.add((b, 11 - len(label)))     # bar must start 11-len(label) cells after it
-    check("hardware meters share one column", bool(offs) and all(b == e for b, e in offs),
-          str(offs))
-    rows = [l for l in lines if re.search(r"\br_[12]\b", l)]
+    row1 = next((l for l in lines if "╭─ Speed" in l), "")
+    row2 = next((l for l in lines if "╭─ Power" in l), "")
+    pairs = (("Speed", "Power"), ("GPU load", "PCIe"), ("VRAM", "CPU"), ("GPU temp", "Disk read"))
+    offs = [(row1.find("╭─ " + a), row2.find("╭─ " + b)) for a, b in pairs]
+    check("tile columns share their starts", all(x >= 0 and x == y for x, y in offs), str(offs))
+    rows = [l for l in lines if re.search(r"\b228\b|\b3,300\b", l)]   # the two rows' PROMPT cells
     check("both request rows present", len(rows) == 2, str(rows))
     if len(rows) == 2:
         e1 = rows[0].rfind("228") + 3
-        e2 = rows[1].rfind("3.3k") + 4
+        e2 = rows[1].rfind("3,300") + 5
         check("request numbers right-align (same end column)", e1 == e2, f"{e1} vs {e2}")
     path_lines = [l for l in lines if "/v1/" in l]
     check("shared path printed once, in the header",
@@ -832,8 +830,8 @@ def t_strip_polarity():
     snap_busy = bm.parse_json(busy, "http://x")
     snap_idle = bm.parse_json(idle, "http://x")
     bm.S = bm.Style(False)
-    strip_b = bm.render_lines(snap_busy, 120, fit=False)[2]
-    strip_i = bm.render_lines(snap_idle, 120, fit=False)[2]
+    strip_b = bm.render_lines(snap_busy, 120, fit=False)[1]
+    strip_i = bm.render_lines(snap_idle, 120, fit=False)[1]
     check("idle keeps the tok/s anchor in the same column",
           "0.0 tok/s" in strip_i and strip_i.index("tok/s") == strip_b.index("tok/s"),
           f"idle={strip_i!r} busy={strip_b!r}")

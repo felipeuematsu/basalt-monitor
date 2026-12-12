@@ -11,41 +11,50 @@ não existe.
 
 ## O que mostra
 
-Template de painéis com borda, no estilo do strata monitor (colunas SERVING / PERFORMANCE /
-BATCHING à esquerda, HARDWARE / RESOURCES / TASKS à direita, tabela RECENT REQUESTS em largura total):
+Layout do monitor do Strata (cabeçalho + linha "Model state" + grade de tiles
+2×4 + barras e tabela embaixo) sobre todos os dados funcionais do Basalt —
+sem abas nem teclas falsas: tudo que existe de verdade em `/metrics` e no
+stream de estado:
 
-- **Header**: nome, chip de estado (▣ GENERATING / IDLE / LOADING n%), chip de conexão
-  (● live / ○ poll / × offline) com o horário ou `STALE` quando o dado envelhece, e uma
-  faixa de campos fixos — tok/s, fila, GPU mais quente, slots, VRAM, lifetime — com
-  tendência ▲/▼ sobre a janela de 60s do servidor. Terminal estreito corta campos do fim
-  da lista de prioridade (lifetime primeiro, velocidade por último); a ordem nunca embaralha
-- **HARDWARE**: grade fixa — medidor de load/VRAM/RAM começa na mesma coluna em toda linha;
-  por placa, **load %**, **temp**, potência (`105/250W`), **VRAM usada/total (GiB)**;
-  **RAM do sistema**; **CPU % + cores + threads**; **disco leitura/escrita MB/s**
-  (o Basalt não amostra escrita: mostra "—")
-- **Cor com uma só linguagem** para toda a tela: acima de 85% fica vermelho, 70-85% amarelo,
-  valores quietos recuam (dim); `idle` do servidor é descanso (dim), nunca "verde ativo";
-  pedidos `done` recuam e `error` grita. As faixas de temperatura (≥80/>90 °C) são
-  intencionalmente diferentes das de carga (≥70/>85%): escalas físicas diferentes, mesma
-  linguagem. Setas de tendência têm polaridade por campo: tok/s subindo = verde; carga
-  subindo = amarelo (aproxima do vermelho), caindo = recua
-- **TASKS**: slots do engine rodando em paralelo (decoding / prefill / idle / preempted),
-  com tok/s individual por slot, sparkline de 60s, agente (api·model), progresso e fila.
-  O quadro tem altura limitada pelo tamanho do terminal; o excedente vira "+N more", então
-  o conjunto de painéis não pisca conforme a carga muda
-- **PERFORMANCE**: velocidade total (tok/s), prefill, tendência com histórico de 60s e recordes
-- **SERVING**: modelo, estado, fila, **contexto preenchido** (meter) e fase
-- **RESOURCES · LOCATION**: onde cada recurso vive: **VRAM** por placa (bus PCI, split
-  experts / kv / other, slots de experts em cache), **RAM** (experts, page cache, other) e
-  **SSD** (conversas estacionadas com bytes e evictions, spill de experts, leitura/escrita)
+- **Cabeçalho**: `BASALT / MONITOR`, URL, modelo + contexto, estado com o texto
+  da fase (● Generating a reply · 38%, ● Waiting for a request) e chip de
+  conexão (● live / ○ poll / × offline) com relógio ou `STALE` quando o dado
+  envelhece
+- **Faixa de sinal**: campos fixos — tok/s, fila, GPU mais quente, slots, VRAM,
+  lifetime — com tendência ▲/▼ sobre a janela de 60s do servidor; terminal
+  estreito corta campos do fim da lista de prioridade (a ordem nunca embaralha)
+- **Model state**: os cinco estados com o atual em destaque, os números do
+  progresso (`282 / 1,024 tokens · 28%`) e a barra de progresso
+- **Tiles** (Speed, GPU load, VRAM, GPU temp / Power, PCIe, CPU, Disk read):
+  valor grande + nota + sparkline de 60s; com 2+ placas, a agregação do strata
+  (carga da placa mais ocupada, VRAM/potência somadas, temp da mais quente,
+  link mais lento) + faixa **Cards** por placa
+- **TASKS**: slots do engine rodando em paralelo (decoding / prefill / idle /
+  preempted), com tok/s individual por slot, sparkline, agente (api·model),
+  progresso e fila; o excedente vira "+N more", então o conjunto de painéis não
+  pisca conforme a carga muda
+- **RESOURCES · LOCATION**: onde cada recurso vive: **VRAM** por placa (bus
+  PCI, split experts / kv / other, slots de experts em cache), **RAM**
+  (experts, page cache, other) e **SSD** (conversas estacionadas com bytes e
+  evictions, spill de experts, leitura/escrita — o Basalt não amostra escrita:
+  mostra "—")
 - **BATCHING / PARALLEL**: slots ocupados, fases, experts, espera mais antiga
-- **SESSION / ENGINE · MODELS**: totais de vida, médias de latência, fatos do engine
-  (commit, quant, kv) e modelos do router com status/contexto — ENGINE e MODELS são um
-  painel fundido (economiza 2 linhas de borda por stack). Com terminal alto, o espaço
-  sobra preenchido: médias, fatos e mais slots ociosos entram no quadro (sem estourar a altura)
-- **RECENT REQUESTS**: id, estado, slot, prompt, saída, tok/s, duração e path — números
-  alinhados à direita formando colunas; quando todos os pedidos compartilham o mesmo path,
-  ele aparece uma vez no cabeçalho da tabela em vez de repetir linha a linha
+- **SESSION / ENGINE · MODELS**: totais de vida (Done, cache-hit, recordes,
+  médias), fatos do engine (versão, cuda, CPU, clocks) e modelos do router com
+  status/contexto — ENGINE e MODELS são um painel fundido e o título se adapta
+  (sem modelos no router, o painel é só "ENGINE")
+- **Embaixo**: as barras do strata (Context fill, Experts in VRAM, System RAM +
+  o **Experts in RAM** próprio do Basalt) ao lado da tabela **Recent requests**
+  — TIME STATUS PROMPT REUSED OUTPUT TOK/S DURATION, números alinhados à
+  direita; quando todos os pedidos compartilham o mesmo path, ele aparece uma
+  vez no título da tabela (id e slot vivem em TASKS e no `--json`)
+- **Cor com uma só linguagem**: acima de 85% fica vermelho, 70-85% amarelo,
+  valores quietos recuam (dim); `idle` do servidor é descanso, nunca "verde
+  ativo"; pedidos `done` recuam e `error` grita. As faixas de temperatura
+  (≥80/>90 °C) são intencionalmente diferentes das de carga (≥70/>85%):
+  escalas físicas diferentes, mesma linguagem. Setas de tendência têm
+  polaridade por campo: tok/s subindo = verde; carga subindo = amarelo
+  (aproxima do vermelho), caindo = recua
 
 ## Uso
 
@@ -77,7 +86,7 @@ Servidor com API key responde 401 sem autenticação: passe `--api-key` ou defin
 ## Testes
 
 ```bash
-python3 run_tests.py    # 162 testes contra mock_basalt.py, sem servidor real
+python3 run_tests.py    # 169 testes contra mock_basalt.py, sem servidor real
 python3 mock_basalt.py  # servidor fake para teste manual: SSE, 4 slots paralelos, fila
 ```
 

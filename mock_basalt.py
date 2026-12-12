@@ -80,8 +80,12 @@ class Sim:
         self.slot_hist = [[] for _ in range(SLOTS)]
         self.disk_hist = [None] * HISTORY
         self.reqs = self._seed_requests()
+        # internally consistent totals: 612,450 output tokens at a ~90 tok/s run average
+        # (decode_ms = 612450/90*1000) and 4,820,113 prompt tokens at a ~4.8k tok/s prefill
+        # rate — the run-average speed tile must read like a real server, not 86k tok/s
         self.totals = {"requests": 1287, "prompt": 4_820_113, "reused": 3_110_900, "written": 612_450,
-                       "prompt_ms": 41_233.0, "decode_ms": 7_118.0, "output_tokens": 612_450, "since": self.t - 9000}
+                       "prompt_ms": 1_004_190.0, "decode_ms": 6_805_000.0,
+                       "output_tokens": 612_450, "since": self.t - 9000}
         for i in range(HISTORY):
             self._step_record(self._task_rows())
 
